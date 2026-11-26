@@ -750,15 +750,15 @@ def site_index(aln, p0, n):
 	end = p0 + n
 	rpos, qpos = aln.reference_start, 0
 	for op, length in aln.cigartuples:
-		if op == 0 or op == 7 or op == 8:  # M = X
+		if op in ALIGNED_OPS:
 			if rpos + length > p0:
 				for r in range(max(rpos, p0), min(rpos + length, end)):
 					out[r - p0] = qpos + r - rpos
 			rpos += length
 			qpos += length
-		elif op == 1 or op == 4:  # I S
+		elif op in QUERY_ONLY_OPS:
 			qpos += length
-		elif op == 2 or op == 3:  # D N
+		elif op in REF_ONLY_OPS:
 			rpos += length
 		if rpos >= end:  # past the variant; the rest of the CIGAR can't matter
 			break
@@ -800,7 +800,7 @@ class _CigarCursor:
 		cigar = self.cigar
 		while self.ci < len(cigar):
 			op, n = cigar[self.ci]
-			if op in (0, 7, 8):
+			if op in ALIGNED_OPS:
 				pos -= n
 				if pos < 0:
 					self.icig = n + pos
@@ -809,12 +809,12 @@ class _CigarCursor:
 					return 0
 				self.iseq += n
 				self.iref += n
-			elif op in (1, 4):
+			elif op in QUERY_ONLY_OPS:
 				self.iseq += n
-			elif op in (2, 3):
+			elif op in REF_ONLY_OPS:
 				pos = max(pos - n, 0)
 				self.iref += n
-			elif op not in (5, 6):
+			elif op not in NO_STEP_OPS:
 				return -2
 			self.ci += 1
 			self.icig = 0
@@ -826,17 +826,17 @@ class _CigarCursor:
 		cigar = self.cigar
 		while self.ci < len(cigar):
 			op, n = cigar[self.ci]
-			if op in (0, 7, 8):
+			if op in ALIGNED_OPS:
 				if self.icig < n - 1:
 					self.iseq += 1
 					self.icig += 1
 					self.iref += 1
 					return 0
-			elif op in (2, 3):
+			elif op in REF_ONLY_OPS:
 				self.iref += n
-			elif op in (1, 4):
+			elif op in QUERY_ONLY_OPS:
 				self.iseq += n
-			elif op not in (5, 6):
+			elif op not in NO_STEP_OPS:
 				return -2
 			self.ci += 1
 			self.icig = -1
@@ -845,7 +845,7 @@ class _CigarCursor:
 
 	def after_deletion(self):
 		"""did the cursor just step over a deletion (htslib's catch-up check)"""
-		return self.ci > 0 and self.cigar[self.ci - 1][0] == 2
+		return self.ci > 0 and self.cigar[self.ci - 1][0] == CDEL
 
 
 class MateOverlap:
@@ -941,11 +941,11 @@ class MateOverlap:
 		for op, length in cigar:
 			if rpos > hi:
 				return False
-			if op == 2 or op == 3:
+			if op in REF_ONLY_OPS:
 				if rpos + length > lo:
 					return True
 				rpos += length
-			elif op == 0 or op == 7 or op == 8:
+			elif op in ALIGNED_OPS:
 				rpos += length
 		return False
 
