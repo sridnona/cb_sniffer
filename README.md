@@ -126,7 +126,7 @@ Dependencies
 -------
 
 python3  
-pysam (version pinned in `requirements.txt`)  
+pysam and biopython (versions pinned in `requirements.txt`)  
 
 Docker image
 ----------

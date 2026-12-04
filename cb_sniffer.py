@@ -2,6 +2,7 @@ from collections import Counter, defaultdict
 import gzip
 import itertools
 import pysam
+from Bio.Align import PairwiseAligner
 import logging as logger
 import sys
 import argparse
@@ -494,38 +495,21 @@ def indel_allele(aln, lo, hi, variant, ref):
 	return 'alt' if left_align(r_p, r_seq, ref) == (v_p, v_seq) else None
 
 
+# Smith-Waterman with the scores above. Biopython counts the first gap base in
+# the open score, so a gap of k bases costs GAP_OPEN + k * GAP_EXTEND as above
+ALIGNER = PairwiseAligner(mode='local', match_score=MATCH, mismatch_score=MISMATCH,
+						  open_gap_score=-(GAP_OPEN + GAP_EXTEND), extend_gap_score=-GAP_EXTEND)
+ALIGNER.wildcard = 'N'
+
+
 def local_score(q, t):
 	"""
 	:return: best local (Smith-Waterman, affine gap) alignment score of
 	 sequences q and t. N matches anything with score 0
 	"""
-	first, ext = GAP_OPEN + GAP_EXTEND, GAP_EXTEND
-	neg = -10 ** 9
-	n = len(t)
-	prev = [0] * (n + 1)  # scores of the previous row
-	f = [neg] * (n + 1)  # best score ending in a gap in t, by column
-	best = 0
-	for x in q:
-		row = [0] * (n + 1)
-		e = neg  # best score ending in a gap in q
-		left = 0
-		for j in range(1, n + 1):
-			y = t[j - 1]
-			if x == y and x != 'N':
-				s = MATCH
-			elif x == 'N' or y == 'N':
-				s = 0
-			else:
-				s = MISMATCH
-			fj = max(prev[j] - first, f[j] - ext)
-			f[j] = fj
-			e = max(left - first, e - ext)
-			h = max(0, prev[j - 1] + s, e, fj)
-			row[j] = left = h
-			if h > best:
-				best = h
-		prev = row
-	return best
+	if not q or not t:
+		return 0  # Biopython rejects empty sequences
+	return int(ALIGNER.score(q, t))
 
 
 class Haplotypes:

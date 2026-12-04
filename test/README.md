@@ -60,7 +60,7 @@ Without `--atac`, cb_sniffer stops with an error because no read has a `UB` tag.
 
 ## Test suite
 
-`test_cb_sniffer.py` checks these results with pytest (needs `pysam` and `pytest`):
+`test_cb_sniffer.py` checks these results with pytest (needs `pysam`, `biopython` and `pytest`):
 
 ```
 pytest test/
