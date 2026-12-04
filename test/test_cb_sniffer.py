@@ -816,15 +816,18 @@ def mates(name, cell, alt1=False, alt2=False, cigar='40M'):
 
 
 def write_atac_bam(tmp_path, reads, cells=('CELL1-1', 'CELL2-1', 'CELL3-1')):
-	"""write reads (see atac_read()) to an indexed BAM, plus a barcode file"""
+	"""
+	write reads (see atac_read()) to an indexed BAM, plus a barcode file.
+	A read may have a 7th field, its 0-based start (default 80)
+	"""
 	import pysam
 	bam = str(tmp_path / 'atac.bam')
 	header = {'HD': {'VN': '1.6', 'SO': 'coordinate'}, 'SQ': [{'SN': '1', 'LN': 1000}]}
 	with pysam.AlignmentFile(bam, 'wb', header=header) as out:
-		for name, cell, cigar, seq, flag, ub in reads:
+		for name, cell, cigar, seq, flag, ub, *start in reads:
 			a = pysam.AlignedSegment()
 			a.query_name, a.cigarstring, a.query_sequence, a.flag = name, cigar, seq, flag
-			a.reference_id, a.reference_start, a.mapping_quality = 0, 80, 60
+			a.reference_id, a.reference_start, a.mapping_quality = 0, start[0] if start else 80, 60
 			if flag & 0x1:
 				a.next_reference_id, a.next_reference_start = 0, 80
 			a.query_qualities = pysam.qualitystring_to_array('F' * len(seq))
@@ -892,6 +895,20 @@ def test_atac_deletion_counts_fragments(tmp_path):
 	assert result.returncode == 0, result.stderr
 	assert (rows[0]['UB_DEPTH'], rows[0]['UB_ALT']) == ('2', '1')
 	assert rows[0]['CB:UB_barcodes'] == 'CELL1-1:fragA'
+
+
+def test_atac_unmapped_mate_at_indel(tmp_path):
+	"""
+	an unmapped read is placed at its mapped mate's position, with no CIGAR.
+	One placed near an indel used to crash indel_allele() ('NoneType' object
+	is not iterable); it's skipped
+	"""
+	reads = ([atac_read('fragA', 'CELL1-1', flag=0x1 | 0x2 | 0x40, cigar='19M1D20M'),  # alt
+			  atac_read('fragB', 'CELL2-1', flag=0x1 | 0x2 | 0x40)]                   # ref
+			 + [('fragC', 'CELL3-1', None, 'A' * 40, 0x1 | 0x4 | 0x80, None, 99)])  # unmapped, placed at 100
+	result, rows = run_atac(tmp_path, reads, '1\t100\t100\tA\t-\tg\tdeletion')
+	assert result.returncode == 0, result.stderr
+	assert (rows[0]['UB_DEPTH'], rows[0]['UB_ALT']) == ('2', '1')
 
 
 def test_atac_with_umis_warns(tmp_path, default_run):
