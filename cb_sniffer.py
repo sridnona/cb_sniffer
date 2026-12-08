@@ -780,9 +780,12 @@ class Haplotypes:
 			third = differs_across(read_part, alt_window, lo_at, hi_at, check)
 			return 'other' if third else 'alt'
 		if margin <= -MIN_MARGIN:
-			# no base is checked: any base in the repeat could be the one an
-			# indel adds or removes, so a mismatch there isn't the variant
-			third = differs_across(read_part, ref_window, self.lo - win_start, self.hi - win_start, ())
+			# a complex variant's ref read must carry the replaced bases. For
+			# an indel no base is checked: any base in the repeat could be the
+			# one it adds or removes, so a mismatch there isn't the variant
+			replaced_at = self.pos - win_start  # replaced bases, in ref_window
+			check = range(replaced_at, replaced_at + self.ref_len) if self.ref_len and self.ins else ()
+			third = differs_across(read_part, ref_window, self.lo - win_start, self.hi - win_start, check)
 			return 'other' if third else 'ref'
 		return None
 

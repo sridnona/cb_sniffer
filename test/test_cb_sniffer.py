@@ -778,7 +778,8 @@ def test_complex_variant(tmp_path):
 
 
 def test_complex_variant_other_alleles_not_alt(tmp_path):
-	"""reads with a different, simpler change at the same place aren't alt"""
+	"""reads with a different, simpler change at the same place are a third
+	allele: neither alt nor ref"""
 	ins_only = CPX_REF[:104] + 'GGGA' + CPX_REF[104:]   # bases inserted, ACCT kept
 	row = run_synthetic(tmp_path, [
 		('22M2D24M', CPX_REF[80:102] + CPX_REF[104:128]),   # CC deleted
@@ -786,7 +787,8 @@ def test_complex_variant_other_alleles_not_alt(tmp_path):
 		('24M4I20M', ins_only[80:128]),                     # insertion only
 		('20M4I24M', CPX_ALT[80:128]),                      # alt
 	], CPX_LINE, CPX_REF)
-	assert row['UB_ALT'] == '1' and row['CB_barcodes'] == 'CELL3-1'
+	assert (row['UB_DEPTH'], row['UB_ALT']) == ('1', '1')
+	assert row['CB_barcodes'] == 'CELL3-1'
 
 
 # complex variant at a repeat boundary: 1-based 100, the last T of 91-100 TTTTTTTTTT,
