@@ -657,9 +657,13 @@ class Haplotypes:
 		# bases. Other mismatches are ignored, as they are next to an SNV
 		if margin >= MIN_MARGIN:
 			alt_start = self.alt_index(win_start)
-			ins_at = self.pos - self.start - alt_start  # inserted bases, in alt_window
-			third = differs_across(read_part, alt_window, self.alt_index(self.lo) - alt_start,
-								   self.alt_index(self.hi) - alt_start, range(ins_at, ins_at + len(self.ins)))
+			lo_at, hi_at = self.alt_index(self.lo) - alt_start, self.alt_index(self.hi) - alt_start
+			# An insertion in a repeat could be placed anywhere along it, so
+			# its bases are every alt base between lo and hi: checking only
+			# the left-aligned copy would miss a read with an extra copy of
+			# the base after the repeat
+			check = range(lo_at + 1, hi_at) if self.ins else ()
+			third = differs_across(read_part, alt_window, lo_at, hi_at, check)
 			return 'other' if third else 'alt'
 		if margin <= -MIN_MARGIN:
 			# no base is checked: any base in the repeat could be the one an

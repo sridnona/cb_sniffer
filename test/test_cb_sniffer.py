@@ -507,6 +507,23 @@ def test_realigned_mismatch_in_repeat_still_counts(tmp_path):
 	assert (row['UB_DEPTH'], row['UB_ALT']) == ('3', '2')
 
 
+def test_realigned_third_allele_either_end_of_repeat(tmp_path):
+	"""an insertion in a repeat can be placed anywhere along it, so a read must
+	match the alt haplotype across the whole repeat. A read carrying an extra
+	copy of a flanking base instead is a third allele, whichever end of the
+	repeat it's at"""
+	ref = random_ref(8, {99: 'TC', 101: 'AAAA', 105: 'GT'})  # C, A run at 1-based 102-105, G
+	before, after = ref[80:101], ref[105:135]
+	row = run_synthetic(tmp_path, [
+		('21M35S', before + 'AAAAA' + after),      # alt, soft-clipped
+		('21M35S', before + 'CAAAA' + after),      # extra C before the run: neither
+		('21M35S', before + 'AAAAG' + after),      # extra G after the run: neither
+		('21M34S', before + 'AAAA' + after),       # ref
+	], '1\t105\t105\t-\tA\tg\tinsertion', ref)
+	assert (row['UB_DEPTH'], row['UB_ALT']) == ('2', '1')
+	assert sorted(row['CB_barcodes'].split(',')) == ['CELL0-1']
+
+
 def test_insertion_in_repeat_real_data(default_run):
 	"""the test insertion is in an AAA run, and two soft-clipped reads put it
 	at the start; they're alt too (only 16 / 10 reads without left-aligning).
