@@ -228,7 +228,7 @@ class GenomicPosition:
 			allele = indel_allele(aln, lo, hi, variant, ref)
 			if allele is REALIGN:
 				allele = haps.allele(aln)
-			if allele:
+			if allele in ('ref', 'alt'):  # 'other' is a third allele: neither
 				yield aln, allele
 
 	def consensus_calling(self,total_barcodes, ub_counts, wt, wu, wc):
@@ -600,7 +600,9 @@ class Haplotypes:
 		realign the part of a read near the indel to both haplotypes
 		:param aln: pysam.AlignedSegment
 		:return: 'ref' or 'alt' if it scores at least MIN_MARGIN better against
-		 that haplotype, otherwise None
+		 that haplotype, and matches it across the repeat (see below). 'other'
+		 if it scores better against one but doesn't match it there: a third
+		 allele, such as a different indel. Otherwise None
 		"""
 		query = aln.query_sequence
 		if query is None:
@@ -648,11 +650,45 @@ class Haplotypes:
 		alt_window = self.alt[self.alt_index(win_start):self.alt_index(win_end) + 1]
 		ref_window = self.ref[win_start - self.start:win_end - self.start + 1]
 		margin = local_score(read_part, alt_window) - local_score(read_part, ref_window)
+		# A read that scores closer to one haplotype can still be a third
+		# allele: a different indel, or different inserted bases. So if it
+		# covers the repeat and its flanking bases (lo..hi), it must have no
+		# indel against that haplotype there, and must carry any inserted
+		# bases. Other mismatches are ignored, as they are next to an SNV
 		if margin >= MIN_MARGIN:
-			return 'alt'
+			alt_start = self.alt_index(win_start)
+			ins_at = self.pos - self.start - alt_start  # inserted bases, in alt_window
+			third = differs_across(read_part, alt_window, self.alt_index(self.lo) - alt_start,
+								   self.alt_index(self.hi) - alt_start, range(ins_at, ins_at + len(self.ins)))
+			return 'other' if third else 'alt'
 		if margin <= -MIN_MARGIN:
-			return 'ref'
+			# no base is checked: any base in the repeat could be the one an
+			# indel adds or removes, so a mismatch there isn't the variant
+			third = differs_across(read_part, ref_window, self.lo - win_start, self.hi - win_start, ())
+			return 'other' if third else 'ref'
 		return None
+
+
+def differs_across(read, hap, span_start, span_end, check):
+	"""
+	is a read that scores closer to a haplotype a third allele?
+	:param read, hap: read and haplotype sequences
+	:param span_start, span_end: indexes in hap of the bases flanking the
+	 repeat (lo, hi)
+	:param check: indexes in hap, inside the span, of bases the read must match
+	:return: True if the best local alignment of read to hap covers
+	 span_start..span_end, and has a gap there or a different base (or N) at
+	 one of the check bases. False if it doesn't reach both ends of the span
+	 (a read that stops inside a repeat can't show which indel it has)
+	"""
+	aln = ALIGNER.align(hap, read)[0]
+	blocks = list(zip(*aln.aligned))  # ((hap_start, hap_end), (read_start, read_end)), gapless
+	if blocks[0][0][0] > span_start or blocks[-1][0][1] <= span_end:
+		return False
+	for (hap_start, hap_end), (read_start, _) in blocks:
+		if hap_start <= span_start and hap_end > span_end:
+			return any(hap[i] != read[read_start + i - hap_start] for i in check)
+	return True  # the span is split across blocks: a gap inside it
 
 
 # reads skipped in atac mode: secondary, QC fail, duplicate, supplementary

@@ -475,6 +475,38 @@ def test_insertion_in_repeat(tmp_path):
 	assert (row['UB_DEPTH'], row['UB_ALT']) == ('3', '2')
 
 
+def test_realigned_third_allele_not_counted(tmp_path):
+	"""a realigned read that scores closer to alt but has a different
+	insertion is a third allele, counted as neither ref nor alt"""
+	before, after = REPEAT_REF[80:100], REPEAT_REF[100:126]  # ends in the A run at 96-100
+	row = run_synthetic(tmp_path, [
+		('20M30S', before + 'GTCT' + after),                          # alt, soft-clipped
+		('20M30S', before + 'GTCC' + after),                          # different inserted base: neither
+		('20M34S', before + 'GTCTGAGA' + after),                      # longer insertion: neither
+		('20M30S', before + 'GTCT' + after[:10] + 'C' + after[11:]),  # alt, with an SNV past it
+		('5S40M', 'CCCCC' + REPEAT_REF[80:120]),                      # ref
+	], '1\t100\t100\t-\tGTCT\tg\tinsertion', REPEAT_REF)
+	assert (row['UB_DEPTH'], row['UB_ALT']) == ('3', '2')
+	assert sorted(row['CB_barcodes'].split(',')) == ['CELL0-1', 'CELL3-1']
+
+
+def with_base(cigar, read_idx, base):
+	"""read following REPEAT_REF for cigar, with one base changed"""
+	seq = read_from_ref(REPEAT_REF, cigar)
+	return cigar, seq[:read_idx] + base + seq[read_idx + 1:]
+
+
+def test_realigned_mismatch_in_repeat_still_counts(tmp_path):
+	"""a mismatch in the repeat sends a read to realignment, but isn't a
+	third allele: only an indel there, or different inserted bases, is"""
+	row = run_synthetic(tmp_path, [
+		('15M1D24M', None),             # deletion of 96: alt
+		with_base('15M1D24M', 16, 'G'),  # deletion of 96, G at 98: alt
+		with_base('40M', 17, 'G'),       # no deletion, G at 98: ref
+	], '1\t96\t96\tA\t-\tg\tdeletion', REPEAT_REF)
+	assert (row['UB_DEPTH'], row['UB_ALT']) == ('3', '2')
+
+
 def test_insertion_in_repeat_real_data(default_run):
 	"""the test insertion is in an AAA run, and two soft-clipped reads put it
 	at the start; they're alt too (only 16 / 10 reads without left-aligning).
