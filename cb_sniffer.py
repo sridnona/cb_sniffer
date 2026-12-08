@@ -412,6 +412,40 @@ def right_align(p, seq, ref_len, ref):
 	return p, seq
 
 
+# CIGAR op codes, as pysam gives them in cigartuples
+CMATCH, CINS, CDEL, CREF_SKIP, CSOFT_CLIP, CHARD_CLIP, CPAD, CEQUAL, CDIFF = range(9)
+ALIGNED_OPS = (CMATCH, CEQUAL, CDIFF)  # M = X: a read base on a reference base
+QUERY_ONLY_OPS = (CINS, CSOFT_CLIP)  # I S: read bases only
+REF_ONLY_OPS = (CDEL, CREF_SKIP)  # D N: reference bases only
+NO_STEP_OPS = (CHARD_CLIP, CPAD)  # H P: neither
+
+
+def cigar_ops(cigar, ref_start):
+	"""
+	step through a CIGAR one op at a time, keeping track of where each op
+	starts on the reference and in the read, so the rules for which ops
+	consume reference and which consume read bases live in one place
+	:param cigar: pysam cigartuples, a list of (op, length)
+	:param ref_start: 0-based reference position of the read's first aligned
+	 base (aln.reference_start)
+	:yield: (op, length, ref_pos, query_pos) for each op, where ref_pos is the
+	 0-based reference position the op starts at and query_pos is the index
+	 of its first base in aln.query_sequence (which includes soft clips, but
+	 not hard clips). After the last op, ref_pos would be aln.reference_end
+	"""
+	ref_pos, query_pos = ref_start, 0
+	for op, length in cigar:
+		yield op, length, ref_pos, query_pos
+		if op in ALIGNED_OPS:
+			ref_pos += length
+			query_pos += length
+		elif op in QUERY_ONLY_OPS:
+			query_pos += length
+		elif op in REF_ONLY_OPS:
+			ref_pos += length
+		# H and P move neither
+
+
 # a read's CIGAR is trusted at an indel only if it's aligned, with no clip,
 # splice or mismatch, across the repeat, and this many bases further on any
 # side where the alignment stops at a clip or splice
@@ -442,57 +476,71 @@ def indel_allele(aln, lo, hi, variant, ref):
 	query = aln.query_sequence
 	if query is None:
 		return None
-	a, b = lo - FLANK, hi + FLANK
-	r, q = aln.reference_start, 0
-	# stretches of the alignment without a clip or splice:
-	# (first ref base, ref base after the last, starts at a clip, ends at a clip)
+	# the repeat plus FLANK bases either side: the region checked for
+	# mismatches and indels, and that a run ending at a clip must reach
+	flank_lo, flank_hi = lo - FLANK, hi + FLANK
+
+	# The CIGAR is split into runs: stretches of alignment (M = X D) with no
+	# clip or splice inside. Each run is stored as
+	# (start, end, clip_before, clip_after): its first reference base, the
+	# reference base after its last, and whether it starts or ends at a
+	# clip or splice (rather than at the end of the read)
 	runs = []
-	run, cut = None, False
-	clean = True
-	events = []
-	for op, n in aln.cigartuples:
-		if op in (0, 2, 7, 8) and run is None:
-			run = [r, cut]
-		if op in (0, 7, 8):  # M = X
-			for i in range(max(r, a), min(r + n, b + 1)):
-				if query[q + i - r] != ref.base(i):
-					clean = False
-			r += n
-			q += n
-		elif op == 1:  # I
-			if a < r <= b:
-				events.append((r, query[q:q + n], 0))
-			q += n
-		elif op == 2:  # D
-			if r <= b and r + n > a:
-				events.append((r, ref.bases(r, n), n))
-			r += n
-		elif op in (3, 4, 5):  # N S H
-			if op == 3 and r <= hi and r + n > lo:
+	run_start = None  # start of the run in progress, None between runs
+	run_clip_before = False  # does the run in progress start at a clip?
+	after_clip = False  # has a clip or splice been seen yet?
+	mismatch = False  # does an aligned base in the flanked region differ from ref?
+	# indels in the flanked region, as (ref_pos, bases, ref_len): ref_pos is
+	# the first deleted base, or the base after the inserted ones; ref_len is
+	# the number of deleted bases, 0 for an insertion
+	indels = []
+
+	for op, length, ref_pos, query_pos in cigar_ops(aln.cigartuples, aln.reference_start):
+		if (op in ALIGNED_OPS or op == CDEL) and run_start is None:
+			run_start, run_clip_before = ref_pos, after_clip
+		if op in ALIGNED_OPS:
+			# compare each aligned base inside the flanked region to the reference
+			for pos in range(max(ref_pos, flank_lo), min(ref_pos + length, flank_hi + 1)):
+				if query[query_pos + pos - ref_pos] != ref.base(pos):
+					mismatch = True
+		elif op == CINS:
+			if flank_lo < ref_pos <= flank_hi:
+				indels.append((ref_pos, query[query_pos:query_pos + length], 0))
+		elif op == CDEL:
+			if ref_pos <= flank_hi and ref_pos + length > flank_lo:
+				indels.append((ref_pos, ref.bases(ref_pos, length), length))
+		elif op in (CREF_SKIP, CSOFT_CLIP, CHARD_CLIP):
+			if op == CREF_SKIP and ref_pos <= hi and ref_pos + length > lo:
 				return None  # spliced across the repeat
-			if run is not None:
-				runs.append((run[0], r, run[1], True))
-			run, cut = None, True
-			if op == 3:
-				r += n
-			elif op == 4:
-				q += n
-	if run is not None:
-		runs.append((run[0], r, run[1], False))
-	covered = any(s <= (a if cut_s else lo) and e > (b if cut_e else hi)
-				  for s, e, cut_s, cut_e in runs)
-	if not covered or not clean or len(events) > 1:
+			# a clip or splice ends the run in progress
+			if run_start is not None:
+				runs.append((run_start, ref_pos, run_clip_before, True))
+			run_start, after_clip = None, True
+	if run_start is not None:
+		# the last run ends at the end of the read, not at a clip
+		runs.append((run_start, aln.reference_end, run_clip_before, False))
+
+	# one run must span the repeat, and FLANK bases more on any side where
+	# it stops at a clip or splice (a read ending there can't be trusted)
+	covered = any(start <= (flank_lo if clip_before else lo) and
+				  end > (flank_hi if clip_after else hi)
+				  for start, end, clip_before, clip_after in runs)
+	if not covered or mismatch or len(indels) > 1:
 		return REALIGN
-	if not events:
+	if not indels:
 		return 'ref'
-	r_p, r_seq, r_len = events[0]
-	in_repeat = (r_p <= hi and r_p + r_len > lo) if r_len else lo < r_p <= hi
+	read_pos, read_seq, read_ref_len = indels[0]
+	if read_ref_len:  # deletion: does it delete a base in the repeat?
+		in_repeat = read_pos <= hi and read_pos + read_ref_len > lo
+	else:  # insertion: is it between two bases of [lo, hi]?
+		in_repeat = lo < read_pos <= hi
 	if not in_repeat:
 		return REALIGN  # an indel next to the repeat, not in it
-	v_p, v_seq, v_len = variant
-	if r_len != v_len or len(r_seq) != len(v_seq):
+	var_pos, var_seq, var_ref_len = variant
+	if read_ref_len != var_ref_len or len(read_seq) != len(var_seq):
 		return None  # different type or length
-	return 'alt' if left_align(r_p, r_seq, ref) == (v_p, v_seq) else None
+	# the same indel, once both are shifted as far left as they go
+	return 'alt' if left_align(read_pos, read_seq, ref) == (var_pos, var_seq) else None
 
 
 # Smith-Waterman with the scores above. Biopython counts the first gap base in
@@ -524,25 +572,28 @@ class Haplotypes:
 		:param variant: left-aligned (p, seq, ref_len) of the variant
 		:param lo, hi: 0-based reference bases flanking the repeat the indel is in
 		"""
-		self.p, seq, self.n = variant
+		# the alt haplotype replaces the ref_len reference bases from pos with ins
+		self.pos, seq, self.ref_len = variant
 		self.lo, self.hi = lo, hi
-		self.ins = '' if self.n else seq
+		self.ins = '' if self.ref_len else seq
 		self.trim = len(seq) + 20  # query bases kept either side of the repeat
 		self.band = len(seq) + 10  # extra reference bases either side of them
 		pad = self.trim + self.band + 10
+		# both haplotypes cover reference bases [start, end), with the
+		# variant applied to the alt one
 		self.start = max(ref.start, lo - pad)
 		self.end = min(ref.end, hi + 1 + pad)
 		self.ref = ref.bases(self.start, self.end - self.start)
-		self.alt = (ref.bases(self.start, self.p - self.start) + self.ins +
-					ref.bases(self.p + self.n, self.end - self.p - self.n))
+		self.alt = (ref.bases(self.start, self.pos - self.start) + self.ins +
+					ref.bases(self.pos + self.ref_len, self.end - self.pos - self.ref_len))
 
-	def alt_index(self, x):
-		""":return: index in self.alt of 0-based reference base x"""
-		if x < self.p:
-			return x - self.start
-		if x >= self.p + self.n:
-			return x - self.start - self.n + len(self.ins)
-		return self.p - self.start  # deleted
+	def alt_index(self, ref_pos):
+		""":return: index in self.alt of 0-based reference base ref_pos"""
+		if ref_pos < self.pos:  # before the variant: same as in self.ref
+			return ref_pos - self.start
+		if ref_pos >= self.pos + self.ref_len:  # after it: shifted by the size change
+			return ref_pos - self.start - self.ref_len + len(self.ins)
+		return self.pos - self.start  # a deleted base: where it would have been
 
 	def allele(self, aln):
 		"""
@@ -554,41 +605,49 @@ class Haplotypes:
 		query = aln.query_sequence
 		if query is None:
 			return None
-		# where each query base would be on the reference: soft-clipped bases
-		# continue the alignment, inserted bases go with the next aligned base.
-		# The read is split into segments at splices
+		# Pair each query base with the reference position it sits at, as
+		# (query_idx, ref_pos). Inserted bases take the position of the next
+		# aligned base. Soft-clipped bases aren't aligned, but are placed as if
+		# the alignment carried on through them, since a clip near an indel
+		# often holds the indel's bases. Deleted bases have no query base, so
+		# don't appear. A splice starts a new segment, since the bases either
+		# side of it are far apart on the reference
 		segments = [[]]
-		r, q = aln.reference_start, 0
-		aligned = False
-		for op, n in aln.cigartuples:
-			if op in (0, 7, 8):  # M = X
-				segments[-1].extend((q + i, r + i) for i in range(n))
-				r += n
-				q += n
-				aligned = True
-			elif op == 1:  # I
-				segments[-1].extend((q + i, r) for i in range(n))
-				q += n
-			elif op == 2:  # D
-				r += n
-			elif op == 3:  # N
+		seen_aligned = False  # tells a leading soft clip from a trailing one
+		for op, length, ref_pos, query_pos in cigar_ops(aln.cigartuples, aln.reference_start):
+			if op in ALIGNED_OPS:
+				segments[-1].extend((query_pos + i, ref_pos + i) for i in range(length))
+				seen_aligned = True
+			elif op == CINS:
+				segments[-1].extend((query_pos + i, ref_pos) for i in range(length))
+			elif op == CREF_SKIP:
 				segments.append([])
-				r += n
-			elif op == 4:  # S
-				start = r if aligned else r - n
-				segments[-1].extend((q + i, start + i) for i in range(n))
-				q += n
-		near = [s for s in segments if s and s[0][1] <= self.hi and s[-1][1] >= self.lo]
+			elif op == CSOFT_CLIP:
+				# a leading clip ends just before the first aligned base, a
+				# trailing one starts just after the last
+				clip_start = ref_pos if seen_aligned else ref_pos - length
+				segments[-1].extend((query_pos + i, clip_start + i) for i in range(length))
+
+		# the segment that overlaps the repeat
+		near = [seg for seg in segments
+				if seg and seg[0][1] <= self.hi and seg[-1][1] >= self.lo]
 		if len(near) != 1:
 			return None  # doesn't reach the repeat, or is spliced next to it
-		kept = [(q, r) for q, r in near[0] if self.lo - self.trim <= r <= self.hi + self.trim]
+		# keep only the query bases within trim of the repeat, so the rest of a
+		# long read doesn't swamp the score
+		kept = [(query_idx, ref_pos) for query_idx, ref_pos in near[0]
+				if self.lo - self.trim <= ref_pos <= self.hi + self.trim]
 		if not kept:
 			return None  # deletes the whole stretch
-		sub = query[kept[0][0]:kept[-1][0] + 1]
-		wa = max(self.start, min(kept[0][1], self.lo + 1) - self.band)
-		wb = min(self.end - 1, max(kept[-1][1], self.hi) + self.band)
-		margin = (local_score(sub, self.alt[self.alt_index(wa):self.alt_index(wb) + 1]) -
-				  local_score(sub, self.ref[wa - self.start:wb - self.start + 1]))
+		read_part = query[kept[0][0]:kept[-1][0] + 1]
+		# the reference window to align it to: the bases it covers (and always
+		# the whole repeat) plus band bases of slack each side, as reference
+		# positions [win_start, win_end]
+		win_start = max(self.start, min(kept[0][1], self.lo + 1) - self.band)
+		win_end = min(self.end - 1, max(kept[-1][1], self.hi) + self.band)
+		alt_window = self.alt[self.alt_index(win_start):self.alt_index(win_end) + 1]
+		ref_window = self.ref[win_start - self.start:win_end - self.start + 1]
+		margin = local_score(read_part, alt_window) - local_score(read_part, ref_window)
 		if margin >= MIN_MARGIN:
 			return 'alt'
 		if margin <= -MIN_MARGIN:
