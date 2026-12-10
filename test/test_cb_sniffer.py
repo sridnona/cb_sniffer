@@ -193,6 +193,23 @@ def test_consensus_umi_collapse():
 	assert cb_rows == {'cell1': ['0', '1', '1'], 'cell2': ['1', '0', '1']}
 
 
+@pytest.mark.parametrize('n_ref, n_alt, call', [
+	(3, 1, 'ref'),   # exactly 75% ref: called
+	(1, 3, 'alt'),   # exactly 75% alt: called
+	(2, 1, None),    # 67%: no consensus
+	(1, 2, None),
+	(1, 1, None),
+	(1, 0, 'ref'),   # unanimous, even with one read
+	(0, 5, 'alt'),
+])
+def test_consensus_threshold(n_ref, n_alt, call):
+	ub = {'ref': ['cell1:umi1'] * n_ref, 'alt': ['cell1:umi1'] * n_alt}
+	summary, cb_text, ub_text = call_consensus(ub)
+	depth, alt = summary[7:9]
+	assert (depth, alt) == {'ref': ('1', '0'), 'alt': ('1', '1'), None: ('0', '0')}[call]
+	assert ('cell1:umi1' in ub_text) == (call is not None)
+
+
 def test_consensus_no_reads():
 	summary, cb_text, ub_text = call_consensus({'ref': [], 'alt': []})
 	assert summary[7:10] == ['0', '0', '0.0']
