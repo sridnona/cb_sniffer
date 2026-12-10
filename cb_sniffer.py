@@ -326,22 +326,14 @@ class GenomicPosition:
 			unalt = alt_reads[utags]
 			utotl = unref + unalt
 			if unref and unalt:
-				if unref / utotl < float(0.75):
-					if unalt / utotl < float(0.75):
-						continue
-					else:
-						un1alt = 1
-						un1ref = 0
-						u1totl = un1ref + un1alt
+				# reads disagree: call the UMI only if enough of them agree
+				frac_alt = unalt / utotl
+				if frac_alt >= UMI_CONSENSUS:
+					un1ref, un1alt = 0, 1
+				elif frac_alt <= 1 - UMI_CONSENSUS:
+					un1ref, un1alt = 1, 0
 				else:
-					if unalt / utotl < float(0.75):
-						un1alt = 0
-						un1ref = 1
-						u1totl = un1ref + un1alt
-					else:
-						un1alt = 1  # this is sanity check in the final file
-						un1ref = 1  # if both are one then the code block failed
-						u1totl = un1ref + un1alt
+					continue  # no consensus: the UMI is left out
 			else:
 				# uniq the ref UB barcode for vaf
 				# if an UB is not seen in both ref and alt bin
@@ -351,7 +343,6 @@ class GenomicPosition:
 				# (the UB file still gets the actual read counts, unref/unalt)
 				un1ref = int(unref > 0)
 				un1alt = int(unalt > 0)
-				u1totl = un1ref + un1alt
 
 			if un1alt:  # append only alt barcodes that have 1
 				UBuniq_barcodes_raw.append(utags)
@@ -1139,6 +1130,10 @@ def _full_qual(aln, i):
 	quals = aln.query_qualities
 	return 255 if quals is None else quals[i]
 
+
+# fraction of a UMI's (or atac fragment's) ref and alt reads that must agree
+# to call it, when its reads disagree
+UMI_CONSENSUS = 0.75
 
 # reads that failed platform/vendor quality checks, skipped in every mode
 QC_FAIL = 0x200
