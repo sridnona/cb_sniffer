@@ -8,14 +8,14 @@ Usage
 ----
 ```{shell}
 python3 cb_sniffer.py -h
-usage: cb_sniffer.py [-h] [-mq MAPQ] [-bq BASEQ] [-r REFERENCE] [--pass-only]
+usage: cb_sniffer.py [-h] [-mq MAPQ] [-bq BASEQ] -r REFERENCE [--pass-only]
                      [--atac]
                      bam_file variant_file barcodes upn
 
 Parse CB barcodes from Single cell rna seq data
 
 positional arguments:
-  bam_file              BAM or CRAM file (CRAM requires -r)
+  bam_file              BAM or CRAM file
   variant_file          variants: tsv file (header line optional), or VCF/BCF
                         (optionally gzipped)
   barcodes              list of good barcodes file (may be gzipped)
@@ -23,30 +23,33 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  -mq MAPQ, --mapq MAPQ
-                        Skip read with mapq smaller than default : 0
-  -bq BASEQ, --baseq BASEQ
-                        Skip bases with base quality less than default : 1
-  -r REFERENCE, --reference REFERENCE
-                        reference FASTA (indexed, may be bgzipped); used to
-                        left-align indels so ones in repeats are found
-                        wherever the aligner put them. Required for CRAM
-                        input, which is decoded with it
+  -mq, --mapq MAPQ      Skip read with mapq smaller than default : 0
+  -bq, --baseq BASEQ    Skip bases with base quality less than default : 1
+  -r, --reference REFERENCE
+                        reference FASTA the reads were aligned to (indexed,
+                        may be bgzipped). Used to check variant ref alleles,
+                        to find indels wherever the aligner put them in a
+                        repeat, to realign soft-clipped reads at indels, and
+                        to decode CRAM input
   --pass-only           VCF input: skip records whose FILTER is not PASS or .
   --atac                scATAC BAM (no UB/UMI tags): count each fragment (read
                         pair) once in place of a UMI, and skip duplicate,
-                        secondary, supplementary and QC-fail reads
+                        secondary and QC-fail reads
 
 ```
 #### BAM or CRAM
-An indexed BAM or CRAM from Cell Ranger, with `CB` and `UB` tags. A CRAM needs `-r`, and the run stops with an error without it. The FASTA must be the reference the CRAM was compressed against, and it's also used for indel left-alignment.
+An indexed BAM or CRAM from Cell Ranger, with `CB` and `UB` tags. For a CRAM, the `-r` FASTA must be the reference it was compressed against.
 
-If none of the reads with a listed barcode have a `UB` tag, the run stops and suggests `--atac`. (Before this check, an scATAC BAM gave empty output with no error.)
+Reads flagged QC-fail (0x200) are skipped. Duplicate-flagged reads are kept, since Cell Ranger flags all but one read per UMI and that one often doesn't cover the variant; the per-UMI collapse counts each UMI once anyway.
+
+Each read is counted at most once per variant. Where a read is split into several alignments, the primary alignment's call is used, and a supplementary (0x800) or secondary (0x100) alignment counts only when the primary doesn't cover the site, as with split reads across a large deletion or a fusion junction. (CellRanger BAMs usually have none, but long-read single-cell BAMs from minimap2 often do)
+
+The default is to assume the input bam is from scRNA and has CB and UB tags. If none of the reads with a listed barcode have a `UB` tag, the run stops and suggests `--atac`.
 
 #### scATAC and Multiome (`--atac`)
 scATAC BAMs (Cell Ranger ATAC or ARC) have `CB` tags but no `UB` UMIs. With `--atac`:
 - Each fragment (read name) takes the place of a UMI. Both mates of a pair are counted, and the 75% consensus rule is applied per fragment, so overlapping mates count once and a fragment whose mates disagree is dropped.
-- Reads flagged duplicate (0x400), secondary (0x100), supplementary (0x800) or QC-fail (0x200) are skipped.
+- Reads flagged duplicate (0x400), secondary (0x100) or QC-fail (0x200) are skipped. Supplementary reads are handled as described above.
 - The output columns are unchanged: in `_counts_UB.tsv` and the `CB:UB_barcodes` column, the barcode is `CB:read_name`.
 - For Multiome (ARC) runs, Cell Ranger translates ATAC barcodes to their paired gene expression barcodes, so the same barcode list works for both BAMs.
 - ATAC reads are aligned with bwa (MAPQ 0-60), so `-mq 30` is a reasonable filter.
@@ -61,7 +64,7 @@ Either a VCF/BCF file (plain, gzipped or bgzipped, no index needed) or a tab-sep
 - Each ALT allele of a multi-allelic record is counted separately, as its own output row.
 - Symbolic (`<DEL>`), breakend and `*` alleles are skipped with a warning.
 - `--pass-only` skips records whose FILTER isn't `PASS` or `.`.
-- In the output, `gene` is the record's `ID` (`.` if missing), and `type` is the variant kind: `snp`, `mnp`, `ins` or `del`.
+- In the output, `gene` is the record's `ID` (`.` if missing), and `type` is the variant kind: `snp`, `mnp`, `ins`, `del` or `complex`.
 - Sample columns are ignored.
 
 ##### TSV
@@ -82,16 +85,22 @@ Accepted `ref`/`var` notations (`start` is 1-based; `stop` isn't used):
 | Insertion, dash style | `-` / `AC` | base before the insertion |
 | Deletion, VCF style | `ACT` / `A` | anchor base (VCF POS) |
 | Insertion, VCF style | `A` / `AAC` | anchor base (VCF POS) |
+| Complex (unequal-length substitution) | `ACCT` / `GCGGGAAA` | first base |
 
-Shared padding bases are trimmed, so `TG` / `CG` is counted as the SNV `T` / `C`. Substitutions whose ref and alt still differ in length after trimming (e.g. `ATC` / `GG`) aren't supported and are skipped with a warning.
+Shared padding bases are trimmed, so `TG` / `CG` is counted as the SNV `T` / `C`, and `ACCT` / `ACGGGAAT` as the complex variant `C` / `GGGAA` at the third base. A variant whose ref and alt are the same is skipped with a warning.
 For multi-base substitutions, only reads covering every base without a gap are counted, and every base must pass `-bq`.
 
-#### Reference (`-r`)
-An indexed FASTA (`samtools faidx`; bgzipped is fine). Required for CRAM input. It's used to left-align indels, both the variant and each read's indels, so an indel in a repeat matches wherever the aligner placed it in the repeat.
-For a ref read, the read must span the whole repeat with no indel or splice in it; reads ending inside the repeat are neither ref nor alt.
-Without `-r`, indels are matched only at the exact position given, and a warning is printed.
-SNPs and multi-base substitutions don't use the reference.
-With `-r`, the deleted bases of each deletion are also checked against the reference, and a warning is printed if they don't match.
+#### Reference (`-r`, required)
+An indexed FASTA (`samtools faidx`; bgzipped is fine): the reference the reads were aligned to. `-r` is now required. Earlier versions made it optional, and without it matched indels only at the exact position given.
+
+- The ref allele of every variant is checked against it, and a warning is printed if it doesn't match. A chromosome missing from the FASTA stops the run, with a hint if the FASTA has it under the other naming convention (`chr1` vs `1`).
+- Indels are left-aligned, both the variant and each read's indels, so an indel in a repeat matches wherever the aligner placed it in the repeat.
+- A read is called from its CIGAR only if it's aligned with no soft clip, splice or mismatch across the whole repeat the indel is in, plus 5 bases further on any side where the alignment stops at a clip or splice. Such a read is ref if it has no indel there, and alt if its only indel there is the variant.
+- Other reads near an indel, such as reads soft-clipped at an insertion or tandem duplication, or reads with a deletion near their end aligned as mismatches, are realigned. The part of the read near the indel, soft clips included, is aligned (Smith-Waterman, with BWA-MEM's scores) to the reference and to the reference with the indel applied. The read is called if it scores at least 3 better against one than the other. Reads that end inside the repeat score the same against both and aren't counted. A read that scores closer to one but covers the repeat with a different indel there, or with different inserted bases, is a third allele and isn't counted as either. Since an insertion in a repeat could be placed anywhere along it, an alt read must match the alt sequence across the whole repeat.
+- A read spliced across the repeat isn't counted.
+- Complex variants (ref and alt differ in length after trimming, e.g. `ACCT` / `GCGGGAAA`) can be aligned in many ways: as mismatches plus an insertion or deletion, as a deletion next to an insertion, or soft-clipped. A read is called ref from its CIGAR if it matches the reference across the substitution and 5 bases either side, as above. Every other read that reaches the substitution is realigned to the reference and to the reference with the substitution applied.
+
+SNPs and multi-base substitutions use the reference only for the ref allele check.
 
 #### barcodes
 One barcode per line, plain or gzipped (e.g. Cell Ranger's `barcodes.tsv.gz`), detected from the file contents.
@@ -123,7 +132,7 @@ Dependencies
 -------
 
 python3  
-pysam (version pinned in `requirements.txt`)  
+pysam and biopython (versions pinned in `requirements.txt`)  
 
 Docker image
 ----------

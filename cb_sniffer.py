@@ -2,6 +2,7 @@ from collections import Counter, defaultdict
 import gzip
 import itertools
 import pysam
+from Bio.Align import PairwiseAligner
 import logging as logger
 import sys
 import argparse
@@ -49,9 +50,12 @@ class GenomicPosition:
 		  dash indels       C/-            start = first deleted base
 		                    -/A            start = base before the insertion
 		  VCF-style indels  ACT/A, A/AC    start = anchor base (VCF POS)
+		  complex           ATC/GG, ACCT/GCGGGAAA  unequal-length substitution,
+		                    start = first base
 
 		sets:
-		  self.kind     'snp', 'mnp', 'ins', 'del' or 'complex'
+		  self.kind     'snp', 'mnp', 'ins', 'del', 'complex', or 'none' if
+		                ref and alt are the same
 		  self.pos      1-based position to pile up on
 		  self.var_ref  ref bases without padding ('' for an insertion)
 		  self.var_alt  alt bases without padding ('' for a deletion)
@@ -81,31 +85,40 @@ class GenomicPosition:
 				pos -= 1  # pile up on the base before the inserted bases
 		elif ref and len(ref) == len(alt):
 			kind = 'snp' if len(ref) == 1 else 'mnp'
+		elif ref:
+			kind = 'complex'  # unequal-length substitution
 		else:
-			kind = 'complex'  # unequal-length substitution, or ref == alt
+			kind = 'none'  # ref == alt
 		self.kind, self.pos, self.var_ref, self.var_alt = kind, pos, ref, alt
 
 	def classify(self):
 		"""
-		:return: 'snp', 'mnp', 'ins', 'del' or 'complex'
+		:return: 'snp', 'mnp', 'ins', 'del', 'complex' or 'none'
 		"""
 		return self.kind
 
-	def read_allele(self, read, baseq):
+	def read_allele(self, aln, baseq, idx=None, quals=None):
 		"""
 		bases a read carries across a snp/mnp
+		:param idx: query index of each variant base in the read, from site_index()
+		:param quals: base quality of each variant base (overlapping mates can lower these)
 		:return: base string, or None if the read doesn't cover every base
 		without a gap or any base is below baseq
 		"""
 		n = len(self.var_alt)
-		qpos = read.query_position
-		if n > 1:
-			aligned = dict((r, q) for q, r in read.alignment.get_aligned_pairs(matches_only=True))
-			if any(aligned.get(self.pos - 1 + i) != qpos + i for i in range(n)):
-				return None
-		if min(read.alignment.query_qualities[qpos:qpos + n]) < int(baseq):
+		if idx is None:
+			idx = site_index(aln, self.pos - 1, n)
+		q = idx[0]
+		# every variant base must be aligned, at consecutive query positions
+		# (no deletion, intron or insertion inside an mnp)
+		if q is None or any(idx[i] != q + i for i in range(1, n)):
 			return None
-		return read.alignment.query_sequence[qpos:qpos + n]
+		if quals is None:
+			quals = site_quals(aln, idx)
+		if min(quals) < int(baseq):
+			return None
+		seq = aln.query_sequence
+		return seq[q:q + n] if seq else None  # no stored sequence ('*')
 
 	@classmethod
 	def from_fields(cls, chrm, start, end, ref, alt, gene, event):
@@ -133,10 +146,10 @@ class GenomicPosition:
 		:param bar: good barcodes dict
 		:param mapq: mapping quality
 		:param baseq: base quality (snp/mnp only)
-		:param fasta: pysam.FastaFile used to left-align indels, or None
+		:param fasta: pysam.FastaFile, used to left-align indels and realign reads at them
 		:param atac: scATAC mode: there are no UMIs, so each fragment (read
-		 name) stands in for a UMI, and secondary, QC-fail, duplicate and
-		 supplementary reads are skipped
+		 name) stands in for a UMI, and secondary and duplicate reads are
+		 skipped as well as QC-fail ones (which are skipped in either mode)
 		:return: two dicts 1) CB:UB barcodes of all counted reads, by read name
 		2) dict with ref and alt CB:UB barcodes (CB:read name in atac mode)
 		"""
@@ -147,28 +160,26 @@ class GenomicPosition:
 		mapq = int(mapq)
 
 		def keep(aln):
-			# cheap filters, checked before working out a read's allele.
+			# cheap filters, remove reads before spending the time to look at the allele
 			# An unmapped read can be placed at its mate's position, with no CIGAR
 			if aln.is_unmapped or aln.mapping_quality < mapq:
 				return False
-			if atac and aln.flag & ATAC_SKIP_FLAGS:
+			if aln.flag & (ATAC_SKIP_FLAGS if atac else QC_FAIL):
 				return False
 			try:
-				# only good barcodes
+				# only look at known good barcodes
 				return aln.get_tag('CB') in bar and (atac or aln.has_tag('UB'))
 			except KeyError:  # no CB tag
 				return False
 
-		if self.kind in ('ins', 'del'):
-			ref = None
-			if fasta is not None:
-				ref = RefWindow(fasta, self.chrm, self.pos - 1, self.pos + len(self.var_ref))
+		if self.kind in ('ins', 'del', 'complex'):
+			ref = RefWindow(fasta, self.chrm, self.pos - 1, self.pos + len(self.var_ref))
 			reads = self.indel_reads(pile, ref, keep)
 		else:
 			# in atac mode keep both mates where they overlap; they're one
 			# fragment, and consensus_calling() drops it if they disagree
 			reads = self.snp_reads(pile, baseq, keep, ignore_overlaps=not atac)
-		for aln, allele in reads:
+		for aln, allele in read_once(reads):
 			ustring = aln.get_tag('CB') + ':' + (aln.query_name if atac else aln.get_tag('UB'))
 			barUcodes[aln.query_name].append(ustring)
 			bar_count[allele].append(ustring)
@@ -177,23 +188,59 @@ class GenomicPosition:
 	def snp_reads(self, pile, baseq, keep, ignore_overlaps=True):
 		"""
 		:param keep: function, False for reads to skip before checking their allele
-		:param ignore_overlaps: where read mates overlap, let htslib keep only
-		 the higher-quality base (it zeroes the other mate's base quality)
+		:param ignore_overlaps: where read mates overlap, keep only one mate's
+		 base, the way htslib's pileup does (see MateOverlap)
 		:return: generator of (alignment, 'ref' or 'alt') for a snp/mnp
 		reads with a third allele (or N, or part of an mnp) are neither ref nor alt
+
+		Reads are fetched and each CIGAR is walked to the variant. This gives the
+		same reads as a pileup, without stepping a pileup across every base from
+		the leftmost read, which is slow where spliced reads span long introns.
 		"""
-		for pileupcolumn in pile.pileup(reference=self.chrm, start=self.pos - 1, end=self.pos,
-										truncate=True, stepper="nofilter", max_depth=100000000,
-										multiple_iterators=False,  # one pileup at a time; CRAM warns otherwise
-										min_base_quality=0, ignore_overlaps=ignore_overlaps):
-			for read in pileupcolumn.pileups:
-				if read.is_del or read.is_refskip or not keep(read.alignment):
-					continue
-				allele = self.read_allele(read, baseq)
-				if allele == self.var_ref:
-					yield read.alignment, 'ref'
-				elif allele == self.var_alt:
-					yield read.alignment, 'alt'
+		p0, n, baseq = self.pos - 1, len(self.var_ref), int(baseq)
+
+		def calls(aln, idx, quals):
+			allele = self.read_allele(aln, baseq, idx, quals)
+			if allele == self.var_ref:
+				yield aln, 'ref'
+			elif allele == self.var_alt:
+				yield aln, 'alt'
+
+		waiting = {}  # read name -> first mate, until its mate arrives
+		# the pileup was read at the first variant base only, so fetch reads
+		# overlapping that base (mnp reads ending early fail in read_allele)
+		for aln in pile.fetch(self.chrm, p0, p0 + 1):
+			if aln.is_unmapped:  # pileup skips these
+				continue
+			pair = ignore_overlaps and MateOverlap.pairable(aln)
+			kept = keep(aln)
+			# keep() ran after the pileup, so a read it drops can still lower
+			# its mate's qualities: hold on to it if it might pair
+			if not kept and not pair:
+				continue
+			idx = site_index(aln, p0, n)
+			if not pair:
+				yield from calls(aln, idx, None)
+				continue
+			read = [aln, kept, idx, site_quals(aln, idx)]
+			name = aln.query_name
+			first = waiting.pop(name, None)
+			if first is not None:
+				# second mate: settle the overlap, then call both
+				MateOverlap.tweak(first, read, p0, n)
+				for a, k, i, q in (first, read):
+					if k:
+						yield from calls(a, i, q)
+			elif MateOverlap.waits(aln):
+				# first mate: wait, since its qualities may still change
+				waiting[name] = read
+			elif kept:
+				# its mate started earlier but wasn't fetched here (or wasn't pairable)
+				yield from calls(aln, idx, read[3])
+		# mates that never turned up don't reach the site; call these as-is
+		for a, k, i, q in waiting.values():
+			if k:
+				yield from calls(a, i, q)
 
 	def indel_event(self):
 		"""
@@ -205,28 +252,49 @@ class GenomicPosition:
 
 	def indel_reads(self, pile, ref, keep):
 		"""
-		:param ref: RefWindow around the variant, or None to match indels
-		 only at the exact position given
+		:param ref: RefWindow around the variant
 		:param keep: function, False for reads to skip before checking their allele
-		:return: generator of (alignment, 'ref' or 'alt') for an insertion/deletion
+		:return: generator of (alignment, 'ref' or 'alt') for an insertion,
+		 deletion or complex variant
 
-		The variant and each read's indels are left-aligned, so an indel the
-		aligner placed elsewhere in a repeat still matches. A ref read must
-		span the whole repeat (every position the indel could be placed at)
-		with no indel or splice in it; other reads are neither ref nor alt.
+		Indel could be in a repeat, so we get all positions that it could be
+		found by left- and right-aligning it. If the CIGAR is clean (across the site
+		and FLANK bases on either side) then allele is called from the CIGAR
+		(see indel_allele()). More complicated reads near the indel (soft-clipped 
+		ending near it, mismatches or other indels near it) are then realigned to
+		the ref and alt haplotypes to see which matches better (see Haplotypes).
+		Reads that fit neither clearly better are not included in the counts.
+
+		A complex variant (unequal-length substitution, eg ACCT/GCGGGAAA) can
+		be aligned many ways: as mismatches plus an insertion or deletion, as
+		a deletion plus an insertion, or soft-clipped, and the indels can be
+		moved into repeats either side of it. So only reference reads are
+		called from the CIGAR, if they match the reference across all the
+		bases an alt read could be shifted over (see complex_span()), and
+		every other read nearby is realigned.
 		"""
-		p, seq, ref_len = self.indel_event()
-		if ref is not None and ref_len and ref.bases(p, ref_len) != seq:
-			warn("deleted bases don't match the reference ({}): {}\t{}\t{}\t{}".format(
-				ref.bases(p, ref_len), self.chrm, self.start, self.ref, self.alt))
-		variant = left_align(p, seq, ref) + (ref_len,)
-		right = right_align(p, seq, ref_len, ref)[0]
-		lo, hi = variant[0] - 1, right + ref_len  # ref bases flanking the repeat
-		for aln in pile.fetch(self.chrm, lo, hi + 1):
+		if self.kind == 'complex':
+			p, seq, ref_len = self.pos - 1, self.var_alt, len(self.var_ref)
+			variant = (p, seq, ref_len)
+			lo, hi = complex_span(p, ref_len, seq, ref)
+			haps = Haplotypes(ref, p, ref_len, seq, lo, hi)
+		else:
+			p, seq, ref_len = self.indel_event()
+			variant = left_align(p, seq, ref) + (ref_len,)
+			right = right_align(p, seq, ref_len, ref)[0]
+			lo, hi = variant[0] - 1, right + ref_len  # ref bases flanking the repeat
+			haps = Haplotypes(ref, variant[0], ref_len, '' if ref_len else variant[1], lo, hi)
+		# a read aligned just short of the repeat can still reach it with a soft clip
+		reach = len(seq) + FLANK
+		for aln in pile.fetch(self.chrm, max(0, lo - reach), hi + reach + 1):
 			if not keep(aln):
 				continue
 			allele = indel_allele(aln, lo, hi, variant, ref)
-			if allele:
+			if self.kind == 'complex' and allele != 'ref':
+				allele = REALIGN  # the CIGAR can only be trusted for ref reads
+			if allele is REALIGN:
+				allele = haps.allele(aln)
+			if allele in ('ref', 'alt'):  # 'other' is a third allele: neither
 				yield aln, allele
 
 	def consensus_calling(self,total_barcodes, ub_counts, wt, wu, wc):
@@ -242,8 +310,8 @@ class GenomicPosition:
 		"""
 		uniqub_barcodes_raw = set()  # uni depth
 
-		for tupru in total_barcodes.values():
-			uniqub_barcodes_raw.update(tupru)
+		for val in total_barcodes.values():
+			uniqub_barcodes_raw.update(val)
 		# reads per CB:UB, counted once rather than per UMI
 		ref_reads = Counter(ub_counts['ref'])
 		alt_reads = Counter(ub_counts['alt'])
@@ -373,6 +441,7 @@ class RefWindow:
 	def __init__(self, fasta, chrm, start, end, pad=1000):
 		self.start = max(0, start - pad)
 		self.seq = fasta.fetch(chrm, self.start, end + pad).upper()
+		self.end = self.start + len(self.seq)
 
 	def base(self, i):
 		i -= self.start
@@ -388,10 +457,10 @@ def left_align(p, seq, ref):
 	:param p: 0-based first reference base the indel affects: the first deleted
 	 base for a deletion, the base after the inserted bases for an insertion
 	:param seq: deleted or inserted bases
-	:param ref: RefWindow, or None to leave the indel where it is
+	:param ref: RefWindow
 	:return: (p, seq) after shifting
 	"""
-	while ref is not None and seq and ref.base(p - 1) == seq[-1]:
+	while seq and ref.base(p - 1) == seq[-1]:
 		seq = seq[-1] + seq[:-1]
 		p -= 1
 	return p, seq
@@ -403,62 +472,697 @@ def right_align(p, seq, ref_len, ref):
 	:param ref_len: len(seq) for a deletion, 0 for an insertion
 	:return: (p, seq) after shifting, see left_align()
 	"""
-	while ref is not None and seq and ref.base(p + ref_len) == seq[0]:
+	while seq and ref.base(p + ref_len) == seq[0]:
 		seq = seq[1:] + seq[0]
 		p += 1
 	return p, seq
 
 
+def complex_span(p, n, seq, ref):
+	"""
+	the reference bases a read must match, with no indel, to be a ref read at
+	a complex variant. An aligner can write the alt as indels moved away from
+	the substitution, into repeats either side of it (eg T>GG at the last T of
+	TTTTGGGG as a T deleted at the start of the T run and GG inserted after
+	the G run), leaving the bases at the substitution looking like ref.
+	So the span is widened until its reference bases can't be found in the
+	alt haplotype nearby: then a read with them isn't an alt read, however
+	it's aligned. It's widened on both sides, then trimmed back on each.
+	:param p: 0-based first reference base replaced
+	:param n: number of reference bases replaced
+	:param seq: bases in their place
+	:param ref: RefWindow
+	:return: (lo, hi), 0-based first and last base of the span, at least the
+	 bases either side of the substitution. Stops at the RefWindow's edges
+	"""
+	# a read anchored outside the repeats is shifted against the alt by at
+	# most the event size: copies of the span further away don't count
+	slack = n + len(seq) + FLANK
+
+	def in_alt(lo, hi):
+		lo = max(lo, ref.start)  # p is the first base of the contig
+		a, b = max(ref.start, lo - slack), min(ref.end, hi + 1 + slack)
+		alt = ref.bases(a, p - a) + seq + ref.bases(p + n, b - p - n)
+		return ref.bases(lo, hi + 1 - lo) in alt
+
+	lo, hi = p - 1, p + n
+	while in_alt(lo, hi) and (lo > ref.start or hi < ref.end - 1):
+		if lo > ref.start:
+			lo -= 1
+		if hi < ref.end - 1:
+			hi += 1
+	while lo < p - 1 and not in_alt(lo + 1, hi):
+		lo += 1
+	while hi > p + n and not in_alt(lo, hi - 1):
+		hi -= 1
+	return lo, hi
+
+
+# CIGAR op codes, as pysam gives them in cigartuples
+CMATCH, CINS, CDEL, CREF_SKIP, CSOFT_CLIP, CHARD_CLIP, CPAD, CEQUAL, CDIFF = range(9)
+ALIGNED_OPS = (CMATCH, CEQUAL, CDIFF)  # M = X: a read base on a reference base
+QUERY_ONLY_OPS = (CINS, CSOFT_CLIP)  # I S: read bases only
+REF_ONLY_OPS = (CDEL, CREF_SKIP)  # D N: reference bases only
+NO_STEP_OPS = (CHARD_CLIP, CPAD)  # H P: neither
+
+
+def cigar_ops(cigar, ref_start):
+	"""
+	step through a CIGAR one op at a time, keeping track of where each op
+	starts on the reference and in the read, so the rules for which ops
+	consume reference and which consume read bases live in one place
+	:param cigar: pysam cigartuples, a list of (op, length)
+	:param ref_start: 0-based reference position of the read's first aligned
+	 base (aln.reference_start)
+	:yield: (op, length, ref_pos, query_pos) for each op, where ref_pos is the
+	 0-based reference position the op starts at and query_pos is the index
+	 of its first base in aln.query_sequence (which includes soft clips, but
+	 not hard clips). After the last op, ref_pos would be aln.reference_end
+	"""
+	ref_pos, query_pos = ref_start, 0
+	for op, length in cigar:
+		yield op, length, ref_pos, query_pos
+		if op in ALIGNED_OPS:
+			ref_pos += length
+			query_pos += length
+		elif op in QUERY_ONLY_OPS:
+			query_pos += length
+		elif op in REF_ONLY_OPS:
+			ref_pos += length
+		# H and P move neither
+
+
+# a read's CIGAR is trusted at an indel only if it's aligned, with no clip,
+# splice or mismatch, across the repeat, and this many bases further on any
+# side where the alignment stops at a clip or splice
+FLANK = 5
+# realignment scores, BWA-MEM's defaults: a gap of k bases costs
+# GAP_OPEN + k * GAP_EXTEND
+MATCH, MISMATCH, GAP_OPEN, GAP_EXTEND = 1, -4, 6, 1
+# a realigned read must score this much better against one haplotype than
+# the other to be called
+MIN_MARGIN = 3
+# returned by indel_allele() for reads that need realigning
+REALIGN = object()
+
+
 def indel_allele(aln, lo, hi, variant, ref):
 	"""
+	call a read from its CIGAR, if the CIGAR can be trusted
 	:param aln: pysam.AlignedSegment
 	:param lo, hi: 0-based reference bases flanking the repeat the indel is in
 	:param variant: left-aligned (p, seq, ref_len) of the variant
-	:param ref: RefWindow or None
-	:return: 'alt' if the read's only indel between lo and hi is the variant,
-	 'ref' if the read is aligned at lo and hi with no indel or splice
-	 between them, otherwise None
+	:param ref: RefWindow
+	:return: if the read is aligned with no clip, splice or mismatch across
+	 [lo, hi], reaching FLANK bases further on any side where the alignment
+	 stops at a clip or splice: 'ref' if it has no indel there, 'alt' if its
+	 only indel there is the variant, None if its only indel is something else.
+	 None if it's spliced across the repeat. Otherwise REALIGN
 	"""
-	r, q = aln.reference_start, 0
-	events = []
-	covered = 0
-	for op, n in aln.cigartuples:
-		if op in (0, 7, 8):  # M = X
-			covered += (r <= lo < r + n) + (r <= hi < r + n)
-			r += n
-			q += n
-		elif op == 1:  # I
-			if lo < r <= hi:
-				if aln.query_sequence is None:
-					return None
-				events.append((r, aln.query_sequence[q:q + n], 0))
-			q += n
-		elif op in (2, 3):  # D N
-			if r <= hi and r + n > lo:
-				if op == 3:
-					return None  # spliced across the repeat
-				events.append((r, ref.bases(r, n) if ref is not None else None, n))
-			r += n
-		elif op == 4:  # S
-			q += n
-	if not events:
-		return 'ref' if covered == 2 else None
-	if len(events) > 1:
+	query = aln.query_sequence
+	if query is None:
 		return None
-	r_p, r_seq, r_len = events[0]
-	v_p, v_seq, v_len = variant
-	if r_len != v_len or (r_len == 0 and len(r_seq) != len(v_seq)):
+	# the repeat plus FLANK bases either side: the region checked for
+	# mismatches and indels, and that a run ending at a clip must reach
+	flank_lo, flank_hi = lo - FLANK, hi + FLANK
+
+	# The CIGAR is split into runs: stretches of alignment (M = X D) with no
+	# clip or splice inside. Each run is stored as
+	# (start, end, clip_before, clip_after): its first reference base, the
+	# reference base after its last, and whether it starts or ends at a
+	# clip or splice (rather than at the end of the read)
+	runs = []
+	run_start = None  # start of the run in progress, None between runs
+	run_clip_before = False  # does the run in progress start at a clip?
+	after_clip = False  # has a clip or splice been seen yet?
+	mismatch = False  # does an aligned base in the flanked region differ from ref?
+	# indels in the flanked region, as (ref_pos, bases, ref_len): ref_pos is
+	# the first deleted base, or the base after the inserted ones; ref_len is
+	# the number of deleted bases, 0 for an insertion
+	indels = []
+
+	for op, length, ref_pos, query_pos in cigar_ops(aln.cigartuples, aln.reference_start):
+		if (op in ALIGNED_OPS or op == CDEL) and run_start is None:
+			run_start, run_clip_before = ref_pos, after_clip
+		if op in ALIGNED_OPS:
+			# compare each aligned base inside the flanked region to the reference
+			for pos in range(max(ref_pos, flank_lo), min(ref_pos + length, flank_hi + 1)):
+				if query[query_pos + pos - ref_pos] != ref.base(pos):
+					mismatch = True
+		elif op == CINS:
+			if flank_lo < ref_pos <= flank_hi:
+				indels.append((ref_pos, query[query_pos:query_pos + length], 0))
+		elif op == CDEL:
+			if ref_pos <= flank_hi and ref_pos + length > flank_lo:
+				indels.append((ref_pos, ref.bases(ref_pos, length), length))
+		elif op in (CREF_SKIP, CSOFT_CLIP, CHARD_CLIP):
+			if op == CREF_SKIP and ref_pos <= hi and ref_pos + length > lo:
+				return None  # spliced across the repeat
+			# a clip or splice ends the run in progress
+			if run_start is not None:
+				runs.append((run_start, ref_pos, run_clip_before, True))
+			run_start, after_clip = None, True
+	if run_start is not None:
+		# the last run ends at the end of the read, not at a clip
+		runs.append((run_start, aln.reference_end, run_clip_before, False))
+
+	# one run must span the repeat, and FLANK bases more on any side where
+	# it stops at a clip or splice (a read ending there can't be trusted)
+	covered = any(start <= (flank_lo if clip_before else lo) and
+				  end > (flank_hi if clip_after else hi)
+				  for start, end, clip_before, clip_after in runs)
+	if not covered or mismatch or len(indels) > 1:
+		return REALIGN
+	if not indels:
+		return 'ref'
+	read_pos, read_seq, read_ref_len = indels[0]
+	if read_ref_len:  # deletion: does it delete a base in the repeat?
+		in_repeat = read_pos <= hi and read_pos + read_ref_len > lo
+	else:  # insertion: is it between two bases of [lo, hi]?
+		in_repeat = lo < read_pos <= hi
+	if not in_repeat:
+		return REALIGN  # an indel next to the repeat, not in it
+	var_pos, var_seq, var_ref_len = variant
+	if read_ref_len != var_ref_len or len(read_seq) != len(var_seq):
 		return None  # different type or length
-	if ref is None:
-		# deleted bases aren't known without the reference
-		same = r_p == v_p and (r_len > 0 or r_seq == v_seq)
-	else:
-		same = left_align(r_p, r_seq, ref) == (v_p, v_seq)
-	return 'alt' if same else None
+	# the same indel, once both are shifted as far left as they go
+	return 'alt' if left_align(read_pos, read_seq, ref) == (var_pos, var_seq) else None
 
 
-# reads skipped in atac mode: secondary, QC fail, duplicate, supplementary
-ATAC_SKIP_FLAGS = 0x100 | 0x200 | 0x400 | 0x800
+# Smith-Waterman with the scores above. Biopython counts the first gap base in
+# the open score, so a gap of k bases costs GAP_OPEN + k * GAP_EXTEND as above
+ALIGNER = PairwiseAligner(mode='local', match_score=MATCH, mismatch_score=MISMATCH,
+						  open_gap_score=-(GAP_OPEN + GAP_EXTEND), extend_gap_score=-GAP_EXTEND)
+ALIGNER.wildcard = 'N'
+
+
+def local_score(q, t):
+	"""
+	:return: best local (Smith-Waterman, affine gap) alignment score of
+	 sequences q and t. N matches anything with score 0
+	"""
+	if not q or not t:
+		return 0  # Biopython rejects empty sequences
+	return int(ALIGNER.score(q, t))
+
+
+class Haplotypes:
+	"""
+	ref and alt sequence around an indel or complex variant, to realign
+	reads whose CIGAR can't be trusted (see indel_allele())
+	"""
+
+	def __init__(self, ref, pos, ref_len, ins, lo, hi):
+		"""
+		the alt haplotype replaces the ref_len reference bases from pos with ins
+		:param ref: RefWindow
+		:param pos: 0-based first reference base the variant affects (for an
+		 indel, left-aligned as in left_align())
+		:param ref_len: number of reference bases replaced (0 for an insertion)
+		:param ins: bases in their place ('' for a deletion)
+		:param lo, hi: 0-based reference bases flanking the repeat the variant is in
+		"""
+		self.pos, self.ref_len, self.ins = pos, ref_len, ins
+		self.lo, self.hi = lo, hi
+		size = max(ref_len, len(ins))
+		self.trim = size + 20  # query bases kept either side of the repeat
+		self.band = size + 10  # extra reference bases either side of them
+		pad = self.trim + self.band + 10
+		# both haplotypes cover reference bases [start, end), with the
+		# variant applied to the alt one
+		self.start = max(ref.start, lo - pad)
+		self.end = min(ref.end, hi + 1 + pad)
+		self.ref = ref.bases(self.start, self.end - self.start)
+		self.alt = (ref.bases(self.start, self.pos - self.start) + self.ins +
+					ref.bases(self.pos + self.ref_len, self.end - self.pos - self.ref_len))
+
+	def alt_index(self, ref_pos):
+		""":return: index in self.alt of 0-based reference base ref_pos"""
+		if ref_pos < self.pos:  # before the variant: same as in self.ref
+			return ref_pos - self.start
+		if ref_pos >= self.pos + self.ref_len:  # after it: shifted by the size change
+			return ref_pos - self.start - self.ref_len + len(self.ins)
+		return self.pos - self.start  # a deleted base: where it would have been
+
+	def allele(self, aln):
+		"""
+		realign the part of a read near the indel to both haplotypes
+		:param aln: pysam.AlignedSegment
+		:return: 'ref' or 'alt' if it scores at least MIN_MARGIN better against
+		 that haplotype, and matches it across the repeat (see below). 'other'
+		 if it scores better against one but doesn't match it there: a third
+		 allele, such as a different indel. Otherwise None
+		"""
+		query = aln.query_sequence
+		if query is None:
+			return None
+		# Pair each query base with the reference position it sits at, as
+		# (query_idx, ref_pos). Inserted bases take the position of the next
+		# aligned base. Soft-clipped bases aren't aligned, but are placed as if
+		# the alignment carried on through them, since a clip near an indel
+		# often holds the indel's bases. Deleted bases have no query base, so
+		# don't appear. A splice starts a new segment, since the bases either
+		# side of it are far apart on the reference
+		segments = [[]]
+		seen_aligned = False  # tells a leading soft clip from a trailing one
+		for op, length, ref_pos, query_pos in cigar_ops(aln.cigartuples, aln.reference_start):
+			if op in ALIGNED_OPS:
+				segments[-1].extend((query_pos + i, ref_pos + i) for i in range(length))
+				seen_aligned = True
+			elif op == CINS:
+				segments[-1].extend((query_pos + i, ref_pos) for i in range(length))
+			elif op == CREF_SKIP:
+				segments.append([])
+			elif op == CSOFT_CLIP:
+				# a leading clip ends just before the first aligned base, a
+				# trailing one starts just after the last
+				clip_start = ref_pos if seen_aligned else ref_pos - length
+				segments[-1].extend((query_pos + i, clip_start + i) for i in range(length))
+
+		# the segment that overlaps the repeat
+		near = [seg for seg in segments
+				if seg and seg[0][1] <= self.hi and seg[-1][1] >= self.lo]
+		if len(near) != 1:
+			return None  # doesn't reach the repeat, or is spliced next to it
+		# keep only the query bases within trim of the repeat, so the rest of a
+		# long read doesn't swamp the score
+		kept = [(query_idx, ref_pos) for query_idx, ref_pos in near[0]
+				if self.lo - self.trim <= ref_pos <= self.hi + self.trim]
+		if not kept:
+			return None  # deletes the whole stretch
+		read_part = query[kept[0][0]:kept[-1][0] + 1]
+		# the reference window to align it to: the bases it covers (and always
+		# the whole repeat) plus band bases of slack each side, as reference
+		# positions [win_start, win_end]
+		win_start = max(self.start, min(kept[0][1], self.lo + 1) - self.band)
+		win_end = min(self.end - 1, max(kept[-1][1], self.hi) + self.band)
+		alt_window = self.alt[self.alt_index(win_start):self.alt_index(win_end) + 1]
+		ref_window = self.ref[win_start - self.start:win_end - self.start + 1]
+		margin = local_score(read_part, alt_window) - local_score(read_part, ref_window)
+		# A read that scores closer to one haplotype can still be a third
+		# allele: a different indel, or different inserted bases. So if it
+		# covers the repeat and its flanking bases (lo..hi), it must have no
+		# indel against that haplotype there, and must carry any inserted
+		# bases. Other mismatches are ignored, as they are next to an SNV
+		if margin >= MIN_MARGIN:
+			alt_start = self.alt_index(win_start)
+			lo_at, hi_at = self.alt_index(self.lo) - alt_start, self.alt_index(self.hi) - alt_start
+			if not self.ins:  # a deletion: no bases to carry
+				check = ()
+			elif self.ref_len:  # a complex variant: its replacement bases
+				ins_at = self.pos - self.start - alt_start
+				check = range(ins_at, ins_at + len(self.ins))
+			else:
+				# An insertion in a repeat could be placed anywhere along it,
+				# so its bases are every alt base between lo and hi: checking
+				# only the left-aligned copy would miss a read with an extra
+				# copy of the base after the repeat
+				check = range(lo_at + 1, hi_at)
+			third = differs_across(read_part, alt_window, lo_at, hi_at, check)
+			return 'other' if third else 'alt'
+		if margin <= -MIN_MARGIN:
+			# a complex variant's ref read must carry the replaced bases. For
+			# an indel no base is checked: any base in the repeat could be the
+			# one it adds or removes, so a mismatch there isn't the variant
+			replaced_at = self.pos - win_start  # replaced bases, in ref_window
+			check = range(replaced_at, replaced_at + self.ref_len) if self.ref_len and self.ins else ()
+			third = differs_across(read_part, ref_window, self.lo - win_start, self.hi - win_start, check)
+			return 'other' if third else 'ref'
+		return None
+
+
+def differs_across(read, hap, span_start, span_end, check):
+	"""
+	is a read that scores closer to a haplotype a third allele?
+	:param read, hap: read and haplotype sequences
+	:param span_start, span_end: indexes in hap of the bases flanking the
+	 repeat (lo, hi)
+	:param check: indexes in hap, inside the span, of bases the read must match
+	:return: True if the best local alignment of read to hap covers
+	 span_start..span_end, and has a gap there or a different base (or N) at
+	 one of the check bases. False if it doesn't reach both ends of the span
+	 (a read that stops inside a repeat can't show which indel it has)
+	"""
+	aln = ALIGNER.align(hap, read)[0]
+	blocks = list(zip(*aln.aligned))  # ((hap_start, hap_end), (read_start, read_end)), gapless
+	if blocks[0][0][0] > span_start or blocks[-1][0][1] <= span_end:
+		return False
+	for (hap_start, hap_end), (read_start, _) in blocks:
+		if hap_start <= span_start and hap_end > span_end:
+			return any(hap[i] != read[read_start + i - hap_start] for i in check)
+	return True  # the span is split across blocks: a gap inside it
+
+
+def site_index(aln, start, n_bases):
+	"""
+	:param start: 0-based reference position of the first variant base
+	:param n_bases: number of variant bases
+	:return: list of the query index aligned to each of the n_bases reference
+	positions, None where the read has no base there (deletion, intron, or
+	the read doesn't reach it)
+	"""
+	query_idx = [None] * n_bases
+	end = start + n_bases  # reference position after the last variant base
+	for op, length, ref_pos, query_pos in cigar_ops(aln.cigartuples, aln.reference_start):
+		if ref_pos >= end:  # past the variant; the rest of the CIGAR can't matter
+			break
+		if op in ALIGNED_OPS:
+			# the variant bases this op covers, if any
+			for pos in range(max(ref_pos, start), min(ref_pos + length, end)):
+				query_idx[pos - start] = query_pos + pos - ref_pos
+	return query_idx
+
+
+def site_quals(aln, idx):
+	"""
+	:return: base quality at each query index in idx (None where idx is None)
+	"""
+	quals = aln.query_qualities  # read once: pysam copies the array on each access
+	if quals is None:  # no qualities stored ('*'); htslib holds these as 255
+		return [None if i is None else 255 for i in idx]
+	return [None if i is None else quals[i] for i in idx]
+
+
+class _CigarCursor:
+	"""
+	Steps through the aligned (M/=/X) bases of a CIGAR. A port of htslib's
+	cigar_iref2iseq_set() and cigar_iref2iseq_next() (sam.c), so MateOverlap
+	visits the same bases in the same order.
+
+	set() and next() return 0 on an aligned base, -1 once past the end of
+	the read, -2 on an unknown CIGAR op. iref is relative to the read's
+	start, so callers add reference_start to compare mates.
+
+	The field names are htslib's, to make it easy to check against sam.c.
+	Unlike cigar_ops(), it moves one base at a time and can stop in the
+	middle of an op, which is what the mate overlap walk needs.
+	"""
+	def __init__(self, cigar):
+		self.cigar = cigar
+		self.ci = 0     # index of the current CIGAR op
+		self.icig = 0   # how many bases into that op the cursor is
+		self.iseq = 0   # query index of the current base
+		self.iref = 0   # reference offset of the current base from the read's start
+
+	def set(self, offset):
+		"""move to the first aligned base at or after reference offset `offset`"""
+		if offset < 0:
+			return -1
+		self.icig = self.iseq = self.iref = 0
+		cigar = self.cigar
+		# offset counts down the reference bases still to step over
+		while self.ci < len(cigar):
+			op, length = cigar[self.ci]
+			if op in ALIGNED_OPS:
+				offset -= length
+				if offset < 0:  # the target is inside this op: stop there
+					self.icig = length + offset
+					self.iseq += self.icig
+					self.iref += self.icig
+					return 0
+				self.iseq += length
+				self.iref += length
+			elif op in QUERY_ONLY_OPS:
+				self.iseq += length
+			elif op in REF_ONLY_OPS:
+				# a target inside a deletion or intron moves to the first
+				# aligned base after it
+				offset = max(offset - length, 0)
+				self.iref += length
+			elif op not in NO_STEP_OPS:
+				return -2
+			self.ci += 1
+			self.icig = 0
+		self.iseq = -1
+		return -1
+
+	def next(self):
+		"""move to the next aligned base"""
+		cigar = self.cigar
+		while self.ci < len(cigar):
+			op, length = cigar[self.ci]
+			if op in ALIGNED_OPS:
+				if self.icig < length - 1:  # another base left in this op
+					self.iseq += 1
+					self.icig += 1
+					self.iref += 1
+					return 0
+				# at the op's last base: step past the rest of it below
+			elif op in REF_ONLY_OPS:
+				self.iref += length
+			elif op in QUERY_ONLY_OPS:
+				self.iseq += length
+			elif op not in NO_STEP_OPS:
+				return -2
+			# on to the next op. iseq/iref still point at the last aligned
+			# base: skipped ops (I S D N) add their whole length, and the
+			# += 1 on entering the next aligned op steps off that base onto
+			# the op's first one (icig -1 -> 0)
+			self.ci += 1
+			self.icig = -1
+		self.iseq = self.iref = -1
+		return -1
+
+	def after_deletion(self):
+		"""did the cursor just step over a deletion (htslib's catch-up check)"""
+		return self.ci > 0 and self.cigar[self.ci - 1][0] == CDEL
+
+
+class MateOverlap:
+	"""
+	Where the two mates of a pair overlap, htslib's pileup (ignore_overlaps)
+	keeps only one of them at each base, by changing base qualities: if the
+	bases agree, one mate gets the sum of both qualities (at most 200) and
+	the other gets 0; if they disagree, the better one keeps 80% of its
+	quality and the other gets 0. This repeats that for reads from fetch(),
+	following overlap_push() and tweak_overlap_quality() in htslib's sam.c,
+	so counts don't change from when cb_sniffer used a pileup.
+
+	A read is [alignment, kept, site_index(), site_quals()]; only the
+	qualities at the variant are needed, so only those are changed.
+	"""
+	@staticmethod
+	def pairable(aln):
+		"""can the read be paired with its mate (htslib overlap_push())"""
+		f = aln.flag
+		if f & 0x8 or not f & 0x2:  # mate unmapped, or not a proper pair
+			return False
+		if aln.next_reference_id >= 0 and aln.reference_id != aln.next_reference_id:
+			return False
+		end = aln.reference_start + aln.reference_length
+		return not (abs(aln.template_length) >= 2 * aln.query_length
+					and aln.next_reference_start >= end)
+
+	@staticmethod
+	def waits(aln):
+		"""
+		is the read's mate still to come: htslib only stores the read whose
+		mate starts at or after it; the later mate then finds it by name
+		"""
+		mpos = aln.next_reference_start
+		return mpos >= aln.reference_start or (aln.flag & 0x1 and mpos == -1)
+
+	@staticmethod
+	def first_keeps(name):
+		"""
+		which mate keeps the base when both agree, or tie on quality:
+		htslib picks by a hash of the read name
+		"""
+		M = 0xffffffff
+		s = name.encode()
+		h = s[0] if s else 0
+		if h:
+			for c in s[1:]:
+				h = (h * 31 + c) & M
+		h = (h + (~(h << 15) & M)) & M
+		h ^= h >> 10
+		h = (h + (h << 3)) & M
+		h ^= h >> 6
+		h = (h + (~(h << 11) & M)) & M
+		h ^= h >> 16
+		return h & 1
+
+	@staticmethod
+	def tweak(mate_a, mate_b, start, n_bases):
+		"""
+		:param mate_a: the earlier read of the pair (changed in place)
+		:param mate_b: the later one (changed in place)
+		:param start: 0-based reference position of the first variant base
+		:param n_bases: number of variant bases
+		"""
+		a_aln, a_kept, a_idx, a_quals = mate_a
+		b_aln, b_kept, b_idx, b_quals = mate_b
+		# only qualities at the site matter, and only for reads keep() passed
+		a_counted = a_kept and any(i is not None for i in a_idx)
+		b_counted = b_kept and any(i is not None for i in b_idx)
+		if not a_counted and not b_counted:
+			return  # neither is counted here
+		a_wins_ties = MateOverlap.first_keeps(a_aln.query_name)
+		# the stretch where the mates can overlap, up to the last variant base
+		overlap_start, last_base = b_aln.reference_start, start + n_bases - 1
+		gapped = (MateOverlap._gap(a_aln.cigartuples, a_aln.reference_start, overlap_start, last_base) or
+				  MateOverlap._gap(b_aln.cigartuples, b_aln.reference_start, overlap_start, last_base))
+		if not gapped:
+			# with no deletion or intron between the start of the overlap and
+			# the variant, both mates step through it together, so each base
+			# is compared to the other mate's base at the same position
+			if b_aln.reference_start >= a_aln.reference_end:
+				return  # mates don't overlap
+			a_seq, b_seq = a_aln.query_sequence, b_aln.query_sequence
+			for i in range(n_bases):
+				a_qi, b_qi = a_idx[i], b_idx[i]  # query index of variant base i
+				if a_qi is not None and b_qi is not None:
+					a_quals[i], b_quals[i] = MateOverlap._resolve(
+						a_seq[a_qi] == b_seq[b_qi], a_quals[i], b_quals[i], a_wins_ties)
+			return
+		# otherwise a deletion shifts which bases htslib compares, and can
+		# lower bases not covered by the other mate: walk it as htslib does
+		MateOverlap._tweak_walk(mate_a, mate_b, start, n_bases, a_wins_ties)
+
+	@staticmethod
+	def _gap(cigar, ref_start, lo, hi):
+		"""
+		:param cigar, ref_start: the read's cigartuples and reference_start
+		:return: does the read have a deletion or intron touching reference
+		 positions lo..hi
+		"""
+		for op, length, ref_pos, _ in cigar_ops(cigar, ref_start):
+			if ref_pos > hi:
+				return False
+			if op in REF_ONLY_OPS and ref_pos + length > lo:
+				return True
+		return False
+
+	@staticmethod
+	def _resolve(same, qual_a, qual_b, a_wins_ties):
+		"""new qualities (a, b) for one base covered by both mates"""
+		if same:  # agreement adds confidence, but only one mate counts it
+			qual = min(qual_a + qual_b, 200)
+			return (qual, 0) if a_wins_ties else (0, qual)
+		# bases disagree: trust the better one, at reduced quality
+		if qual_a > qual_b:
+			return int(0.8 * qual_a), 0
+		if qual_a < qual_b:
+			return 0, int(0.8 * qual_b)
+		return (int(0.8 * qual_a), 0) if a_wins_ties else (0, int(0.8 * qual_b))
+
+	@staticmethod
+	def _tweak_walk(mate_a, mate_b, start, n_bases, a_wins_ties):
+		"""tweak_overlap_quality() for mates with deletions or introns"""
+		a_aln, _, a_idx, a_site_quals = mate_a
+		b_aln, _, b_idx, b_site_quals = mate_b
+		a_start, b_start = a_aln.reference_start, b_aln.reference_start
+		a_seq, b_seq = a_aln.query_sequence, b_aln.query_sequence
+		a_len, b_len = a_aln.query_length, b_aln.query_length
+		last_base = start + n_bases - 1
+		# qualities at the variant bases, keyed by query index, so they can be
+		# looked up as the cursors pass them
+		a_quals = {i: q for i, q in zip(a_idx, a_site_quals) if i is not None}
+		b_quals = {i: q for i, q in zip(b_idx, b_site_quals) if i is not None}
+
+		def lowered(qual, keeps):
+			"""a base across the other mate's deletion: 80% if it keeps the base, else 0"""
+			return int(0.8 * qual) if keeps else 0
+
+		# Step both reads base by base from where b starts. next_ref is the
+		# next reference position to compare, and neither cursor goes back.
+		# a_status / b_status are the cursors' return codes: 0 while on an
+		# aligned base, negative once off the end of the read
+		cur_a, cur_b = _CigarCursor(a_aln.cigartuples), _CigarCursor(b_aln.cigartuples)
+		next_ref = b_start
+		a_status = cur_a.set(next_ref - a_start)
+		if a_status < 0:
+			return
+		b_status = cur_b.set(0)
+		if b_status < 0:
+			return
+		while True:
+			# bring each cursor up to next_ref
+			while a_status >= 0 and cur_a.iref >= 0 and cur_a.iref < next_ref - a_start:
+				a_status = cur_a.next()
+			if a_status < 0:
+				break
+			while b_status >= 0 and cur_b.iref >= 0 and cur_b.iref < next_ref - b_start:
+				b_status = cur_b.next()
+			if b_status < 0:
+				break
+			# where each cursor is, as a reference position
+			a_ref, b_ref = cur_a.iref + a_start, cur_b.iref + b_start
+			if min(a_ref, b_ref) > last_base:
+				break  # past the variant, nothing more there can change
+			next_ref = max(next_ref, a_ref, b_ref) + 1
+			if a_ref != b_ref:
+				# the mates landed on different positions: one skipped a gap
+				if a_ref < b_ref and cur_b.after_deletion():
+					# deletion in b: lower a's bases across it
+					while True:
+						if cur_a.iseq in a_quals:
+							a_quals[cur_a.iseq] = lowered(a_quals[cur_a.iseq], a_wins_ties)
+						a_status = cur_a.next()
+						if a_status < 0 or cur_a.iref + a_start >= b_ref:
+							break
+					if a_status < 0:
+						break
+				elif cur_a.after_deletion():
+					# deletion in a: lower b's bases across it
+					while True:
+						if cur_b.iseq in b_quals:
+							b_quals[cur_b.iseq] = lowered(b_quals[cur_b.iseq], not a_wins_ties)
+						b_status = cur_b.next()
+						if b_status < 0 or cur_b.iref + b_start >= a_ref:
+							break
+					if b_status < 0:
+						break
+				else:
+					continue  # eg an intron, htslib skips these
+			if cur_a.iseq > a_len or cur_b.iseq > b_len:
+				break
+			# both on the same position: resolve it, if it's a variant base
+			# (other bases' qualities are left alone, as they aren't used)
+			a_qi, b_qi = cur_a.iseq, cur_b.iseq
+			if a_qi in a_quals or b_qi in b_quals:
+				qual_a = a_quals.get(a_qi, _full_qual(a_aln, a_qi))
+				qual_b = b_quals.get(b_qi, _full_qual(b_aln, b_qi))
+				qual_a, qual_b = MateOverlap._resolve(a_seq[a_qi] == b_seq[b_qi],
+													  qual_a, qual_b, a_wins_ties)
+				if a_qi in a_quals:
+					a_quals[a_qi] = qual_a
+				if b_qi in b_quals:
+					b_quals[b_qi] = qual_b
+		# write the tweaked site qualities back, in variant-base order
+		mate_a[3] = [None if i is None else a_quals[i] for i in a_idx]
+		mate_b[3] = [None if i is None else b_quals[i] for i in b_idx]
+
+
+def _full_qual(aln, i):
+	"""original base quality at query index i (255 if none stored)"""
+	quals = aln.query_qualities
+	return 255 if quals is None else quals[i]
+
+
+# reads that failed platform/vendor quality checks, skipped in every mode
+QC_FAIL = 0x200
+# reads skipped in atac mode: secondary, QC fail, duplicate
+ATAC_SKIP_FLAGS = 0x100 | QC_FAIL | 0x400
+
+
+def read_once(calls):
+	"""
+	Keep one call per read at a site. Reads split into several alignments
+	(supplementary, or secondary) could otherwise be counted more than once.
+	The primary alignment's call wins; a supplementary or secondary one is 
+        used only when the primary has no coverage of the variant site
+	:param calls: iterable of (alignment, allele)
+	:return: list of (alignment, allele), in the order first seen
+	"""
+	best = {}
+	for aln, allele in calls:
+		# read name and which mate it is
+		key = (aln.query_name, aln.flag & 0xC0)
+		rank = 2 if aln.is_secondary else 1 if aln.is_supplementary else 0
+		if key not in best or rank < best[key][0]:
+			best[key] = (rank, aln, allele)
+	return [(aln, allele) for _, aln, allele in best.values()]
 
 
 def has_umis(bam, variants, bar, sample=1000):
@@ -487,6 +1191,20 @@ def has_umis(bam, variants, bar, sample=1000):
 	return False if seen else None
 
 
+def check_ref_allele(x, fasta):
+	"""
+	warn if a variant's ref allele doesn't match the reference
+	:param x: GenomicPosition
+	:param fasta: pysam.FastaFile
+	"""
+	if x.ref == '-':
+		return
+	found = fasta.fetch(x.chrm, x.start - 1, x.start - 1 + len(x.ref)).upper()
+	if found != x.ref.upper():
+		warn("ref allele doesn't match the reference ({}), counting anyway: "
+			 "{}\t{}\t{}\t{}".format(found or 'past the end', x.chrm, x.start, x.ref, x.alt))
+
+
 def warn(msg):
 	logger.warning(msg)
 	print('WARNING: ' + msg, file=sys.stderr)
@@ -508,7 +1226,7 @@ def chrom_alias(name):
 
 
 def is_cram(path):
-	""":return: True if path is a CRAM file, judged by content"""
+	""":return: True if path is a CRAM file"""
 	with open(path, 'rb') as f:
 		return f.read(4) == b'CRAM'
 
@@ -519,14 +1237,14 @@ def is_gzipped(path):
 
 
 def open_text(path):
-	"""open a plain or gzipped (judged by content) text file for reading"""
+	"""open a plain or gzipped (autodetected) text file for reading"""
 	return gzip.open(path, 'rt') if is_gzipped(path) else open(path, 'r')
 
 
 def is_vcf(path):
 	"""
 	:param path: variant file
-	:return: True for VCF (plain, gzip or bgzip) or BCF, judged by content
+	:return: True for VCF (plain, gzip or bgzip) or BCF, autodetected
 	"""
 	with (gzip.open(path, 'rb') if is_gzipped(path) else open(path, 'rb')) as f:
 		head = f.read(16)
@@ -596,7 +1314,7 @@ def read_variants(path, pass_only=False):
 
 if __name__ == '__main__':
 	parser = argparse.ArgumentParser(description='Parse CB barcodes from Single cell rna seq data')
-	parser.add_argument('bam_file', help='BAM or CRAM file (CRAM requires -r)')
+	parser.add_argument('bam_file', help='BAM or CRAM file')
 	parser.add_argument('variant_file', help='variants: tsv file (header line optional), or VCF/BCF (optionally gzipped)')
 	parser.add_argument('barcodes', help='list of good barcodes file (may be gzipped)')
 	parser.add_argument('upn', help='upn/sample name: will be used as prefix for out_file')
@@ -604,16 +1322,17 @@ if __name__ == '__main__':
 						help='Skip read with mapq smaller than default : 0')
 	parser.add_argument('-bq', "--baseq", type=int, default=1,
 						help='Skip bases with base quality less than default : 1')
-	parser.add_argument('-r', '--reference',
-						help='reference FASTA (indexed, may be bgzipped); used to left-align '
-							 'indels so ones in repeats are found wherever the aligner put them. '
-							 'Required for CRAM input, which is decoded with it')
+	parser.add_argument('-r', '--reference', required=True,
+						help='reference FASTA the reads were aligned to (indexed, may be '
+							 'bgzipped). Used to check variant ref alleles, to find indels '
+							 'wherever the aligner put them in a repeat, to realign '
+							 'soft-clipped reads at indels, and to decode CRAM input')
 	parser.add_argument("--pass-only", action='store_true',
 						help='VCF input: skip records whose FILTER is not PASS or .')
 	parser.add_argument("--atac", action='store_true',
 						help='scATAC BAM (no UB/UMI tags): count each fragment (read pair) '
-							 'once in place of a UMI, and skip duplicate, secondary, '
-							 'supplementary and QC-fail reads')
+							 'once in place of a UMI, and skip duplicate, secondary '
+							 'and QC-fail reads')
 
 	args = parser.parse_args()
 
@@ -628,20 +1347,19 @@ if __name__ == '__main__':
 					   format='%(asctime)s %(levelname)s %(message)s')
 	logger.info("Start process")
 	cram = is_cram(bam_file)
-	if cram and not args.reference:
-		die("{}: CRAM input requires a reference FASTA (-r/--reference)".format(bam_file))
 	variant_list = list(read_variants(variants, args.pass_only))
 	logger.info("Number of variants:\t{}".format(len(variant_list)))
-	fasta = None
-	indel_chroms = {x.chrm for x in variant_list if x.kind in ('ins', 'del')}
-	if args.reference:
-		fasta = pysam.FastaFile(args.reference)
-		missing = sorted(indel_chroms - set(fasta.references))
-		if missing:
-			die("{}: no sequence for chromosome(s) {}".format(args.reference, ', '.join(missing)))
-	elif indel_chroms:
-		warn("no --reference given: indels are only counted at the exact position given, "
-			 "not elsewhere in a repeat")
+	fasta = pysam.FastaFile(args.reference)
+	missing = sorted({x.chrm for x in variant_list} - set(fasta.references))
+	if missing:
+		msg = "{}: no sequence for chromosome(s) {}".format(args.reference, ', '.join(missing))
+		renamed = ['{} vs {}'.format(c, chrom_alias(c)) for c in missing if chrom_alias(c) in fasta.references]
+		if renamed:
+			msg += (" - Are the naming conventions different between the variants and the "
+					"reference ({})?".format(', '.join(renamed)))
+		die(msg)
+	for x in variant_list:
+		check_ref_allele(x, fasta)
 
 	bars = GenomicPosition.good_barcodes(barcodes_good)
 	logger.info("Number of good barcodes:\t{}".format(len(bars)))
@@ -675,9 +1393,9 @@ if __name__ == '__main__':
 
 		for x in variant_list:
 			print(x.chrm, x.start, x.event, x.gene, x.classify())
-			if x.kind == 'complex':
-				warn("skipping unsupported variant (ref and alt differ in length "
-					 "after trimming shared bases): {}\t{}\t{}\t{}".format(x.chrm, x.start, x.ref, x.alt))
+			if x.kind == 'none':
+				warn("skipping variant with the same ref and alt: "
+					 "{}\t{}\t{}\t{}".format(x.chrm, x.start, x.ref, x.alt))
 				continue
 			try:
 				barcode_counts = x.count_barcodes(bam, bars, mq, bq, fasta, args.atac)
