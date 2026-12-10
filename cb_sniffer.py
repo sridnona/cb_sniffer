@@ -145,7 +145,9 @@ class GenomicPosition:
 		:param pile: open pysam.AlignmentFile
 		:param bar: good barcodes dict
 		:param mapq: mapping quality
-		:param baseq: base quality (snp/mnp only)
+		:param baseq: base quality: snp/mnp reads with a variant base below it
+		 are skipped; at indels and complex variants, bases below it are
+		 ignored (see indel_reads())
 		:param fasta: pysam.FastaFile, used to left-align indels and realign reads at them
 		:param atac: scATAC mode: there are no UMIs, so each fragment (read
 		 name) stands in for a UMI, and secondary and duplicate reads are
@@ -174,7 +176,7 @@ class GenomicPosition:
 
 		if self.kind in ('ins', 'del', 'complex'):
 			ref = RefWindow(fasta, self.chrm, self.pos - 1, self.pos + len(self.var_ref))
-			reads = self.indel_reads(pile, ref, keep)
+			reads = self.indel_reads(pile, ref, keep, int(baseq))
 		else:
 			# in atac mode keep both mates where they overlap; they're one
 			# fragment, and consensus_calling() drops it if they disagree
@@ -250,10 +252,13 @@ class GenomicPosition:
 			return self.pos - 1, self.var_ref, len(self.var_ref)
 		return self.pos, self.var_alt, 0
 
-	def indel_reads(self, pile, ref, keep):
+	def indel_reads(self, pile, ref, keep, baseq=0):
 		"""
 		:param ref: RefWindow around the variant
 		:param keep: function, False for reads to skip before checking their allele
+		:param baseq: bases below this quality are ignored: a read with one in
+		 the region the CIGAR is checked over is realigned, and they are
+		 masked as N (which scores 0 against any base) when it is
 		:return: generator of (alignment, 'ref' or 'alt') for an insertion,
 		 deletion or complex variant
 
@@ -289,11 +294,11 @@ class GenomicPosition:
 		for aln in pile.fetch(self.chrm, max(0, lo - reach), hi + reach + 1):
 			if not keep(aln):
 				continue
-			allele = indel_allele(aln, lo, hi, variant, ref)
+			allele = indel_allele(aln, lo, hi, variant, ref, baseq)
 			if self.kind == 'complex' and allele != 'ref':
 				allele = REALIGN  # the CIGAR can only be trusted for ref reads
 			if allele is REALIGN:
-				allele = haps.allele(aln)
+				allele = haps.allele(aln, baseq)
 			if allele in ('ref', 'alt'):  # 'other' is a third allele: neither
 				yield aln, allele
 
@@ -566,13 +571,15 @@ MIN_MARGIN = 3
 REALIGN = object()
 
 
-def indel_allele(aln, lo, hi, variant, ref):
+def indel_allele(aln, lo, hi, variant, ref, baseq=0):
 	"""
 	call a read from its CIGAR, if the CIGAR can be trusted
 	:param aln: pysam.AlignedSegment
 	:param lo, hi: 0-based reference bases flanking the repeat the indel is in
 	:param variant: left-aligned (p, seq, ref_len) of the variant
 	:param ref: RefWindow
+	:param baseq: a base below this quality in the flanked region (aligned
+	 or inserted) is treated like a mismatch: the read is realigned
 	:return: if the read is aligned with no clip, splice or mismatch across
 	 [lo, hi], reaching FLANK bases further on any side where the alignment
 	 stops at a clip or splice: 'ref' if it has no indel there, 'alt' if its
@@ -582,6 +589,7 @@ def indel_allele(aln, lo, hi, variant, ref):
 	query = aln.query_sequence
 	if query is None:
 		return None
+	quals = low_quals(aln, baseq)
 	# the repeat plus FLANK bases either side: the region checked for
 	# mismatches and indels, and that a run ending at a clip must reach
 	flank_lo, flank_hi = lo - FLANK, hi + FLANK
@@ -595,7 +603,9 @@ def indel_allele(aln, lo, hi, variant, ref):
 	run_start = None  # start of the run in progress, None between runs
 	run_clip_before = False  # does the run in progress start at a clip?
 	after_clip = False  # has a clip or splice been seen yet?
-	mismatch = False  # does an aligned base in the flanked region differ from ref?
+	# does an aligned base in the flanked region differ from ref, or any
+	# base there (aligned or inserted) fall below baseq?
+	untrusted = False
 	# indels in the flanked region, as (ref_pos, bases, ref_len): ref_pos is
 	# the first deleted base, or the base after the inserted ones; ref_len is
 	# the number of deleted bases, 0 for an insertion
@@ -607,10 +617,13 @@ def indel_allele(aln, lo, hi, variant, ref):
 		if op in ALIGNED_OPS:
 			# compare each aligned base inside the flanked region to the reference
 			for pos in range(max(ref_pos, flank_lo), min(ref_pos + length, flank_hi + 1)):
-				if query[query_pos + pos - ref_pos] != ref.base(pos):
-					mismatch = True
+				i = query_pos + pos - ref_pos
+				if query[i] != ref.base(pos) or (quals and quals[i] < baseq):
+					untrusted = True
 		elif op == CINS:
 			if flank_lo < ref_pos <= flank_hi:
+				if quals and min(quals[query_pos:query_pos + length]) < baseq:
+					untrusted = True
 				indels.append((ref_pos, query[query_pos:query_pos + length], 0))
 		elif op == CDEL:
 			if ref_pos <= flank_hi and ref_pos + length > flank_lo:
@@ -631,7 +644,7 @@ def indel_allele(aln, lo, hi, variant, ref):
 	covered = any(start <= (flank_lo if clip_before else lo) and
 				  end > (flank_hi if clip_after else hi)
 				  for start, end, clip_before, clip_after in runs)
-	if not covered or mismatch or len(indels) > 1:
+	if not covered or untrusted or len(indels) > 1:
 		return REALIGN
 	if not indels:
 		return 'ref'
@@ -654,6 +667,24 @@ def indel_allele(aln, lo, hi, variant, ref):
 ALIGNER = PairwiseAligner(mode='local', match_score=MATCH, mismatch_score=MISMATCH,
 						  open_gap_score=-(GAP_OPEN + GAP_EXTEND), extend_gap_score=-GAP_EXTEND)
 ALIGNER.wildcard = 'N'
+
+
+def low_quals(aln, baseq):
+	"""
+	:return: the read's base qualities, if baseq is set and the read has any
+	 base below it; otherwise None (also if it stores no qualities, '*')
+	"""
+	if baseq <= 0:
+		return None
+	quals = aln.query_qualities  # read once: pysam copies the array on each access
+	if quals is None or min(quals) >= baseq:
+		return None
+	return quals
+
+
+def mask_low_quality(seq, quals, baseq):
+	""":return: seq with each base below baseq quality replaced by N"""
+	return ''.join('N' if q < baseq else b for b, q in zip(seq, quals))
 
 
 def local_score(q, t):
@@ -704,10 +735,12 @@ class Haplotypes:
 			return ref_pos - self.start - self.ref_len + len(self.ins)
 		return self.pos - self.start  # a deleted base: where it would have been
 
-	def allele(self, aln):
+	def allele(self, aln, baseq=0):
 		"""
 		realign the part of a read near the indel to both haplotypes
 		:param aln: pysam.AlignedSegment
+		:param baseq: bases below this quality are masked as N, so they count
+		 for neither haplotype (and fail the check for the bases a read must carry)
 		:return: 'ref' or 'alt' if it scores at least MIN_MARGIN better against
 		 that haplotype, and matches it across the repeat (see below). 'other'
 		 if it scores better against one but doesn't match it there: a third
@@ -750,7 +783,11 @@ class Haplotypes:
 				if self.lo - self.trim <= ref_pos <= self.hi + self.trim]
 		if not kept:
 			return None  # deletes the whole stretch
-		read_part = query[kept[0][0]:kept[-1][0] + 1]
+		part_start, part_end = kept[0][0], kept[-1][0] + 1
+		read_part = query[part_start:part_end]
+		quals = low_quals(aln, baseq)
+		if quals:
+			read_part = mask_low_quality(read_part, quals[part_start:part_end], baseq)
 		# the reference window to align it to: the bases it covers (and always
 		# the whole repeat) plus band bases of slack each side, as reference
 		# positions [win_start, win_end]
@@ -1321,7 +1358,9 @@ if __name__ == '__main__':
 	parser.add_argument('-mq', "--mapq", type=int, default=0,
 						help='Skip read with mapq smaller than default : 0')
 	parser.add_argument('-bq', "--baseq", type=int, default=1,
-						help='Skip bases with base quality less than default : 1')
+						help='minimum base quality. SNVs and multi-base substitutions: '
+							 'skip reads with a variant base below it. Indels and complex '
+							 'variants: ignore bases below it when calling the read. Default: 1')
 	parser.add_argument('-r', '--reference', required=True,
 						help='reference FASTA the reads were aligned to (indexed, may be '
 							 'bgzipped). Used to check variant ref alleles, to find indels '

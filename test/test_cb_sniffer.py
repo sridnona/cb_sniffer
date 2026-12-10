@@ -28,7 +28,7 @@ BARCODES = os.path.join(TEST_DIR, 'barcodes.tsv')
 
 sys.path.insert(0, REPO_DIR)
 from cb_sniffer import (GenomicPosition, is_vcf, read_variants, left_align, right_align,  # noqa: E402
-						local_score, Haplotypes, RefWindow, complex_span)
+						local_score, Haplotypes, RefWindow, complex_span, low_quals, mask_low_quality)
 
 DEL, INS, SNV, SNV_MQ, NOCOV, MNP = 12904213, 13562395, 13625741, 15268954, 10000001, 10066353
 # start position of each site in variants_vcf.tsv -> the same site in variants.tsv
@@ -296,15 +296,17 @@ def test_baseq_filter(tmp_path, default_run):
 	assert counts['30'] == (48, 42)
 
 
-def test_deletion_ignores_baseq(tmp_path, default_run):
-	# the indel branch has no base-quality filter
-	high = run(tmp_path, '-bq', '60')['counts_UB']
-	assert read_counts(high, DEL) == read_counts(default_run['counts_UB'], DEL) == (6, 9)
-
-
-def test_insertion_ignores_baseq(tmp_path, default_run):
-	high = run(tmp_path, '-bq', '60')['counts_UB']
-	assert read_counts(high, INS) == read_counts(default_run['counts_UB'], INS)
+def test_indel_baseq(tmp_path, default_run):
+	"""at indels, bases below -bq are masked as N for realignment"""
+	assert read_counts(default_run['counts_UB'], DEL) == (6, 9)
+	assert read_counts(default_run['counts_UB'], INS) == (14, 13)
+	bq30 = run(tmp_path, '-bq', '30', prefix='bq30')['counts_UB']
+	# 4 alt reads at the insertion have low-quality bases that decided their call
+	assert read_counts(bq30, DEL) == (6, 9)
+	assert read_counts(bq30, INS) == (14, 9)
+	# every base masked: no read can be called
+	bq60 = run(tmp_path, '-bq', '60', prefix='bq60')['counts_UB']
+	assert read_counts(bq60, DEL) == read_counts(bq60, INS) == (0, 0)
 
 
 def read_from_ref(refseq, cigar, start=80):
@@ -323,25 +325,28 @@ def read_from_ref(refseq, cigar, start=80):
 	return seq
 
 
-def run_synthetic(tmp_path, reads, variant_line, refseq='A' * 1000):
+def run_synthetic(tmp_path, reads, variant_line, refseq='A' * 1000, opts=()):
 	"""
 	Write reads to a BAM (each its own cell and UMI, all starting at 1-based
 	position 81 on contig 1), run cb_sniffer on one variant and return its
-	AllCounts row. reads: list of (cigar, sequence or None). A None sequence
-	follows refseq (all A by default), which is also passed as -r.
+	AllCounts row. reads: list of (cigar, sequence or None) or (cigar,
+	sequence or None, quality string). A None sequence follows refseq (all A
+	by default), which is also passed as -r. Qualities default to all F (37).
+	opts: extra command-line options
 	"""
 	import pysam
 	bam = str(tmp_path / 'synthetic.bam')
 	header = {'HD': {'VN': '1.6', 'SO': 'coordinate'}, 'SQ': [{'SN': '1', 'LN': 1000}]}
 	with pysam.AlignmentFile(bam, 'wb', header=header) as out:
-		for i, (cigar, seq) in enumerate(reads):
+		for i, (cigar, seq, *quals) in enumerate(reads):
 			a = pysam.AlignedSegment()
 			a.query_name, a.cigarstring = 'read{}'.format(i), cigar
 			if seq is None:
 				seq = read_from_ref(refseq, cigar)
 			a.query_sequence = seq
 			a.reference_id, a.reference_start, a.mapping_quality = 0, 80, 255
-			a.query_qualities = pysam.qualitystring_to_array('F' * len(a.query_sequence))
+			a.query_qualities = pysam.qualitystring_to_array(
+				quals[0] if quals else 'F' * len(a.query_sequence))
 			a.set_tags([('CB', 'CELL{}-1'.format(i)), ('UB', 'UMI{}'.format(i))])
 			out.write(a)
 	pysam.index(bam)
@@ -349,7 +354,7 @@ def run_synthetic(tmp_path, reads, variant_line, refseq='A' * 1000):
 	(tmp_path / 'v.tsv').write_text('chrm\tstart\tstop\tref\tvar\tgene\ttype\n' + variant_line + '\n')
 	(tmp_path / 'ref.fa').write_text('>1\n' + refseq + '\n')
 	pysam.faidx(str(tmp_path / 'ref.fa'))
-	subprocess.run([sys.executable, SCRIPT, '-r', 'ref.fa', bam, 'v.tsv', 'bc.tsv', 'out'],
+	subprocess.run([sys.executable, SCRIPT, '-r', 'ref.fa', *opts, bam, 'v.tsv', 'bc.tsv', 'out'],
 				   cwd=str(tmp_path), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 	return read_tsv(str(tmp_path / 'out_AllCounts.tsv'))[0]
 
@@ -561,6 +566,54 @@ def test_insertion_soft_clipped_at_any_offset(tmp_path, offset):
 	row = run_synthetic(tmp_path, [(cigar, INS6_ALT[80:126]), (cigar, INS6_REF[80:126])],
 						INS6_LINE, INS6_REF)
 	assert (row['UB_DEPTH'], row['UB_ALT'], row['CB_barcodes']) == ('2', '1', 'CELL0-1')
+
+
+def low_quality(n, at):
+	"""quality string of n bases, Q2 ('#') at the indexes in at, else Q37"""
+	return ''.join('#' if i in at else 'F' for i in range(n))
+
+
+@pytest.mark.parametrize('bq, expected', [('0', ('4', '3')), ('20', ('2', '1'))])
+def test_insertion_low_quality_inserted_bases(tmp_path, bq, expected):
+	"""inserted bases below -bq don't count as the insertion, whether the
+	read is called from its CIGAR or realigned from a soft clip"""
+	full = INS6_ALT[80:126]  # 20 ref bases, the insertion, 20 ref bases
+	row = run_synthetic(tmp_path, [
+		('20M6I20M', full),                                     # alt
+		('20M6I20M', full, low_quality(46, range(20, 26))),    # alt, low-quality insertion
+		('20M26S', full, low_quality(46, range(20, 26))),      # alt in a clip, low quality
+		('46M', INS6_REF[80:126]),                              # ref
+	], INS6_LINE, INS6_REF, opts=('-bq', bq))
+	assert (row['UB_DEPTH'], row['UB_ALT']) == expected
+
+
+def test_insertion_low_quality_flank_still_called(tmp_path):
+	"""a low-quality base near the insertion sends the read to realignment
+	(even when it matches), and one far from it is ignored; both reads are
+	still called from the bases that remain"""
+	full = INS6_ALT[80:126]
+	ref = INS6_REF[80:126]
+	mismatch = ref[:3] + ('A' if ref[3] != 'A' else 'C') + ref[4:]
+	row = run_synthetic(tmp_path, [
+		('20M6I20M', full, low_quality(46, {18})),   # alt, Q2 base 2 before the insertion
+		('46M', ref, low_quality(46, {21})),         # ref, Q2 base right after the site
+		('46M', mismatch, low_quality(46, {3})),     # ref, Q2 mismatch far from the site
+	], INS6_LINE, INS6_REF, opts=('-bq', '20'))
+	assert (row['UB_DEPTH'], row['UB_ALT'], row['CB_barcodes']) == ('3', '1', 'CELL0-1')
+
+
+def test_low_quals_and_masking():
+	pysam = pytest.importorskip('pysam')
+	a = pysam.AlignedSegment()
+	a.query_sequence = 'ACGT'
+	a.query_qualities = [30, 2, 30, 30]
+	assert low_quals(a, 0) is None    # no cutoff
+	assert low_quals(a, 2) is None    # no base below it
+	quals = low_quals(a, 20)
+	assert list(quals) == [30, 2, 30, 30]
+	assert mask_low_quality('ACGT', quals, 20) == 'ANGT'
+	a.query_qualities = None                     # stored as '*'
+	assert low_quals(a, 20) is None
 
 
 def test_insertion_soft_clipped_on_left(tmp_path):
@@ -1322,8 +1375,9 @@ REAL_ATAC_EXPECTED = {
 	# HLA-C has 46 alt fragments with MAPQ < 30
 	('-mq', '30'): {A_GAPDH: (240, 121), A_ACTB: (132, 68), A_HLAC: (274, 130),
 					A_DEL: (447, 182), A_INS: (10, 10)},
+	# at the indels, -bq masks low-quality bases for realignment
 	('-bq', '30'): {A_GAPDH: (228, 119), A_ACTB: (126, 62), A_HLAC: (298, 156),
-					A_DEL: (447, 182), A_INS: (10, 10)},
+					A_DEL: (443, 181), A_INS: (8, 8)},
 }
 
 

@@ -24,7 +24,10 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -mq, --mapq MAPQ      Skip read with mapq smaller than default : 0
-  -bq, --baseq BASEQ    Skip bases with base quality less than default : 1
+  -bq, --baseq BASEQ    minimum base quality. SNVs and multi-base
+                        substitutions: skip reads with a variant base below
+                        it. Indels and complex variants: ignore bases below it
+                        when calling the read. Default: 1
   -r, --reference REFERENCE
                         reference FASTA the reads were aligned to (indexed,
                         may be bgzipped). Used to check variant ref alleles,
@@ -88,7 +91,7 @@ Accepted `ref`/`var` notations (`start` is 1-based; `stop` isn't used):
 | Complex (unequal-length substitution) | `ACCT` / `GCGGGAAA` | first base |
 
 Shared padding bases are trimmed, so `TG` / `CG` is counted as the SNV `T` / `C`, and `ACCT` / `ACGGGAAT` as the complex variant `C` / `GGGAA` at the third base. A variant whose ref and alt are the same is skipped with a warning.
-For multi-base substitutions, only reads covering every base without a gap are counted, and every base must pass `-bq`.
+For multi-base substitutions, only reads covering every base without a gap are counted, and every base must pass `-bq`: a single base below it drops the read.
 
 #### Reference (`-r`, required)
 An indexed FASTA (`samtools faidx`; bgzipped is fine): the reference the reads were aligned to. `-r` is now required. Earlier versions made it optional, and without it matched indels only at the exact position given.
@@ -98,6 +101,7 @@ An indexed FASTA (`samtools faidx`; bgzipped is fine): the reference the reads w
 - A read is called from its CIGAR only if it's aligned with no soft clip, splice or mismatch across the whole repeat the indel is in, plus 5 bases further on any side where the alignment stops at a clip or splice. Such a read is ref if it has no indel there, and alt if its only indel there is the variant.
 - Other reads near an indel, such as reads soft-clipped at an insertion or tandem duplication, or reads with a deletion near their end aligned as mismatches, are realigned. The part of the read near the indel, soft clips included, is aligned (Smith-Waterman, with BWA-MEM's scores) to the reference and to the reference with the indel applied. The read is called if it scores at least 3 better against one than the other. Reads that end inside the repeat score the same against both and aren't counted. A read that scores closer to one but covers the repeat with a different indel there, or with different inserted bases, is a third allele and isn't counted as either. Since an insertion in a repeat could be placed anywhere along it, an alt read must match the alt sequence across the whole repeat.
 - A read spliced across the repeat isn't counted.
+- Bases below `-bq` count for neither allele. A read with one in the repeat or the 5 bases either side, or in its inserted bases, is realigned rather than called from its CIGAR, and low-quality bases are replaced by N (which scores 0 against any base) before it is realigned. A read whose low-quality bases are the ones that tell ref from alt, such as an insertion's bases, isn't counted.
 - Complex variants (ref and alt differ in length after trimming, e.g. `ACCT` / `GCGGGAAA`) can be aligned in many ways: as mismatches plus an insertion or deletion, as a deletion next to an insertion, or soft-clipped. A read is called ref from its CIGAR if it matches the reference across the substitution and 5 bases either side, as above. Every other read that reaches the substitution is realigned to the reference and to the reference with the substitution applied.
 
 SNPs and multi-base substitutions use the reference only for the ref allele check.
