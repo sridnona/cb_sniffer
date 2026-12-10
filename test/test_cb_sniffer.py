@@ -1216,12 +1216,14 @@ def test_atac_unmapped_mate_at_indel(tmp_path):
 	One placed near an indel used to crash indel_allele() ('NoneType' object
 	is not iterable); it's skipped
 	"""
-	reads = ([atac_read('fragA', 'CELL1-1', flag=0x1 | 0x2 | 0x40, cigar='19M1D20M'),  # alt
-			  atac_read('fragB', 'CELL2-1', flag=0x1 | 0x2 | 0x40)]                   # ref
-			 + [('fragC', 'CELL3-1', None, 'A' * 40, 0x1 | 0x4 | 0x80, None, 99)])  # unmapped, placed at 100
-	result, rows = run_atac(tmp_path, reads, '1\t100\t100\tA\t-\tg\tdeletion')
+	reads = [atac_del_read('fragA', 'CELL1-1', 0x1 | 0x2 | 0x40, True),   # alt
+			 atac_del_read('fragB', 'CELL2-1', 0x1 | 0x2 | 0x40, False),  # ref
+			 ('fragC', 'CELL3-1', None, 'A' * 40, 0x1 | 0x4 | 0x80, None, 99)]  # unmapped, placed at 100
+	result, rows = run_atac(tmp_path, reads, '1\t100\t100\tA\t-\tg\tdeletion', refseq=ATAC_DEL_REF)
 	assert result.returncode == 0, result.stderr
 	assert (rows[0]['UB_DEPTH'], rows[0]['UB_ALT']) == ('2', '1')
+
+
 def with_umi(read, ub):
 	"""a read from atac_read() or atac_del_read(), given a UB tag"""
 	return read[:5] + (ub,)
