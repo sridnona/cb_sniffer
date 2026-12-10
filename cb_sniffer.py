@@ -92,21 +92,28 @@ class GenomicPosition:
 		"""
 		return self.kind
 
-	def read_allele(self, read, baseq):
+	def read_allele(self, aln, baseq, idx=None, quals=None):
 		"""
 		bases a read carries across a snp/mnp
+		:param idx: query index of each variant base in the read, from site_index()
+		:param quals: base quality of each variant base (overlapping mates can lower these)
 		:return: base string, or None if the read doesn't cover every base
 		without a gap or any base is below baseq
 		"""
 		n = len(self.var_alt)
-		qpos = read.query_position
-		if n > 1:
-			aligned = dict((r, q) for q, r in read.alignment.get_aligned_pairs(matches_only=True))
-			if any(aligned.get(self.pos - 1 + i) != qpos + i for i in range(n)):
-				return None
-		if min(read.alignment.query_qualities[qpos:qpos + n]) < int(baseq):
+		if idx is None:
+			idx = site_index(aln, self.pos - 1, n)
+		q = idx[0]
+		# every variant base must be aligned, at consecutive query positions
+		# (no deletion, intron or insertion inside an mnp)
+		if q is None or any(idx[i] != q + i for i in range(1, n)):
 			return None
-		return read.alignment.query_sequence[qpos:qpos + n]
+		if quals is None:
+			quals = site_quals(aln, idx)
+		if min(quals) < int(baseq):
+			return None
+		seq = aln.query_sequence
+		return seq[q:q + n] if seq else None  # no stored sequence ('*')
 
 	@classmethod
 	def from_fields(cls, chrm, start, end, ref, alt, gene, event):
@@ -175,23 +182,59 @@ class GenomicPosition:
 	def snp_reads(self, pile, baseq, keep, ignore_overlaps=True):
 		"""
 		:param keep: function, False for reads to skip before checking their allele
-		:param ignore_overlaps: where read mates overlap, let htslib keep only
-		 the higher-quality base (it zeroes the other mate's base quality)
+		:param ignore_overlaps: where read mates overlap, keep only one mate's
+		 base, the way htslib's pileup does (see MateOverlap)
 		:return: generator of (alignment, 'ref' or 'alt') for a snp/mnp
 		reads with a third allele (or N, or part of an mnp) are neither ref nor alt
+
+		Reads are fetched and each CIGAR is walked to the variant. This gives the
+		same reads as a pileup, without stepping a pileup across every base from
+		the leftmost read, which is slow where spliced reads span long introns.
 		"""
-		for pileupcolumn in pile.pileup(reference=self.chrm, start=self.pos - 1, end=self.pos,
-										truncate=True, stepper="nofilter", max_depth=100000000,
-										multiple_iterators=False,  # one pileup at a time; CRAM warns otherwise
-										min_base_quality=0, ignore_overlaps=ignore_overlaps):
-			for read in pileupcolumn.pileups:
-				if read.is_del or read.is_refskip or not keep(read.alignment):
-					continue
-				allele = self.read_allele(read, baseq)
-				if allele == self.var_ref:
-					yield read.alignment, 'ref'
-				elif allele == self.var_alt:
-					yield read.alignment, 'alt'
+		p0, n, baseq = self.pos - 1, len(self.var_ref), int(baseq)
+
+		def calls(aln, idx, quals):
+			allele = self.read_allele(aln, baseq, idx, quals)
+			if allele == self.var_ref:
+				yield aln, 'ref'
+			elif allele == self.var_alt:
+				yield aln, 'alt'
+
+		waiting = {}  # read name -> first mate, until its mate arrives
+		# the pileup was read at the first variant base only, so fetch reads
+		# overlapping that base (mnp reads ending early fail in read_allele)
+		for aln in pile.fetch(self.chrm, p0, p0 + 1):
+			if aln.is_unmapped:  # pileup skips these
+				continue
+			pair = ignore_overlaps and MateOverlap.pairable(aln)
+			kept = keep(aln)
+			# keep() ran after the pileup, so a read it drops can still lower
+			# its mate's qualities: hold on to it if it might pair
+			if not kept and not pair:
+				continue
+			idx = site_index(aln, p0, n)
+			if not pair:
+				yield from calls(aln, idx, None)
+				continue
+			read = [aln, kept, idx, site_quals(aln, idx)]
+			name = aln.query_name
+			first = waiting.pop(name, None)
+			if first is not None:
+				# second mate: settle the overlap, then call both
+				MateOverlap.tweak(first, read, p0, n)
+				for a, k, i, q in (first, read):
+					if k:
+						yield from calls(a, i, q)
+			elif MateOverlap.waits(aln):
+				# first mate: wait, since its qualities may still change
+				waiting[name] = read
+			elif kept:
+				# its mate started earlier but wasn't fetched here (or wasn't pairable)
+				yield from calls(aln, idx, read[3])
+		# mates that never turned up don't reach the site; call these as-is
+		for a, k, i, q in waiting.values():
+			if k:
+				yield from calls(a, i, q)
 
 	def indel_event(self):
 		"""
@@ -693,6 +736,333 @@ def differs_across(read, hap, span_start, span_end, check):
 		if hap_start <= span_start and hap_end > span_end:
 			return any(hap[i] != read[read_start + i - hap_start] for i in check)
 	return True  # the span is split across blocks: a gap inside it
+
+
+def site_index(aln, start, n_bases):
+	"""
+	:param start: 0-based reference position of the first variant base
+	:param n_bases: number of variant bases
+	:return: list of the query index aligned to each of the n_bases reference
+	positions, None where the read has no base there (deletion, intron, or
+	the read doesn't reach it)
+	"""
+	query_idx = [None] * n_bases
+	end = start + n_bases  # reference position after the last variant base
+	for op, length, ref_pos, query_pos in cigar_ops(aln.cigartuples, aln.reference_start):
+		if ref_pos >= end:  # past the variant; the rest of the CIGAR can't matter
+			break
+		if op in ALIGNED_OPS:
+			# the variant bases this op covers, if any
+			for pos in range(max(ref_pos, start), min(ref_pos + length, end)):
+				query_idx[pos - start] = query_pos + pos - ref_pos
+	return query_idx
+
+
+def site_quals(aln, idx):
+	"""
+	:return: base quality at each query index in idx (None where idx is None)
+	"""
+	quals = aln.query_qualities  # read once: pysam copies the array on each access
+	if quals is None:  # no qualities stored ('*'); htslib holds these as 255
+		return [None if i is None else 255 for i in idx]
+	return [None if i is None else quals[i] for i in idx]
+
+
+class _CigarCursor:
+	"""
+	Steps through the aligned (M/=/X) bases of a CIGAR. A port of htslib's
+	cigar_iref2iseq_set() and cigar_iref2iseq_next() (sam.c), so MateOverlap
+	visits the same bases in the same order.
+
+	set() and next() return 0 on an aligned base, -1 once past the end of
+	the read, -2 on an unknown CIGAR op. iref is relative to the read's
+	start, so callers add reference_start to compare mates.
+
+	The field names are htslib's, to make it easy to check against sam.c.
+	Unlike cigar_ops(), it moves one base at a time and can stop in the
+	middle of an op, which is what the mate overlap walk needs.
+	"""
+	def __init__(self, cigar):
+		self.cigar = cigar
+		self.ci = 0     # index of the current CIGAR op
+		self.icig = 0   # how many bases into that op the cursor is
+		self.iseq = 0   # query index of the current base
+		self.iref = 0   # reference offset of the current base from the read's start
+
+	def set(self, offset):
+		"""move to the first aligned base at or after reference offset `offset`"""
+		if offset < 0:
+			return -1
+		self.icig = self.iseq = self.iref = 0
+		cigar = self.cigar
+		# offset counts down the reference bases still to step over
+		while self.ci < len(cigar):
+			op, length = cigar[self.ci]
+			if op in ALIGNED_OPS:
+				offset -= length
+				if offset < 0:  # the target is inside this op: stop there
+					self.icig = length + offset
+					self.iseq += self.icig
+					self.iref += self.icig
+					return 0
+				self.iseq += length
+				self.iref += length
+			elif op in QUERY_ONLY_OPS:
+				self.iseq += length
+			elif op in REF_ONLY_OPS:
+				# a target inside a deletion or intron moves to the first
+				# aligned base after it
+				offset = max(offset - length, 0)
+				self.iref += length
+			elif op not in NO_STEP_OPS:
+				return -2
+			self.ci += 1
+			self.icig = 0
+		self.iseq = -1
+		return -1
+
+	def next(self):
+		"""move to the next aligned base"""
+		cigar = self.cigar
+		while self.ci < len(cigar):
+			op, length = cigar[self.ci]
+			if op in ALIGNED_OPS:
+				if self.icig < length - 1:  # another base left in this op
+					self.iseq += 1
+					self.icig += 1
+					self.iref += 1
+					return 0
+				# at the op's last base: step past the rest of it below
+			elif op in REF_ONLY_OPS:
+				self.iref += length
+			elif op in QUERY_ONLY_OPS:
+				self.iseq += length
+			elif op not in NO_STEP_OPS:
+				return -2
+			# on to the next op. iseq/iref still point at the last aligned
+			# base: skipped ops (I S D N) add their whole length, and the
+			# += 1 on entering the next aligned op steps off that base onto
+			# the op's first one (icig -1 -> 0)
+			self.ci += 1
+			self.icig = -1
+		self.iseq = self.iref = -1
+		return -1
+
+	def after_deletion(self):
+		"""did the cursor just step over a deletion (htslib's catch-up check)"""
+		return self.ci > 0 and self.cigar[self.ci - 1][0] == CDEL
+
+
+class MateOverlap:
+	"""
+	Where the two mates of a pair overlap, htslib's pileup (ignore_overlaps)
+	keeps only one of them at each base, by changing base qualities: if the
+	bases agree, one mate gets the sum of both qualities (at most 200) and
+	the other gets 0; if they disagree, the better one keeps 80% of its
+	quality and the other gets 0. This repeats that for reads from fetch(),
+	following overlap_push() and tweak_overlap_quality() in htslib's sam.c,
+	so counts don't change from when cb_sniffer used a pileup.
+
+	A read is [alignment, kept, site_index(), site_quals()]; only the
+	qualities at the variant are needed, so only those are changed.
+	"""
+	@staticmethod
+	def pairable(aln):
+		"""can the read be paired with its mate (htslib overlap_push())"""
+		f = aln.flag
+		if f & 0x8 or not f & 0x2:  # mate unmapped, or not a proper pair
+			return False
+		if aln.next_reference_id >= 0 and aln.reference_id != aln.next_reference_id:
+			return False
+		end = aln.reference_start + aln.reference_length
+		return not (abs(aln.template_length) >= 2 * aln.query_length
+					and aln.next_reference_start >= end)
+
+	@staticmethod
+	def waits(aln):
+		"""
+		is the read's mate still to come: htslib only stores the read whose
+		mate starts at or after it; the later mate then finds it by name
+		"""
+		mpos = aln.next_reference_start
+		return mpos >= aln.reference_start or (aln.flag & 0x1 and mpos == -1)
+
+	@staticmethod
+	def first_keeps(name):
+		"""
+		which mate keeps the base when both agree, or tie on quality:
+		htslib picks by a hash of the read name
+		"""
+		M = 0xffffffff
+		s = name.encode()
+		h = s[0] if s else 0
+		if h:
+			for c in s[1:]:
+				h = (h * 31 + c) & M
+		h = (h + (~(h << 15) & M)) & M
+		h ^= h >> 10
+		h = (h + (h << 3)) & M
+		h ^= h >> 6
+		h = (h + (~(h << 11) & M)) & M
+		h ^= h >> 16
+		return h & 1
+
+	@staticmethod
+	def tweak(mate_a, mate_b, start, n_bases):
+		"""
+		:param mate_a: the earlier read of the pair (changed in place)
+		:param mate_b: the later one (changed in place)
+		:param start: 0-based reference position of the first variant base
+		:param n_bases: number of variant bases
+		"""
+		a_aln, a_kept, a_idx, a_quals = mate_a
+		b_aln, b_kept, b_idx, b_quals = mate_b
+		# only qualities at the site matter, and only for reads keep() passed
+		a_counted = a_kept and any(i is not None for i in a_idx)
+		b_counted = b_kept and any(i is not None for i in b_idx)
+		if not a_counted and not b_counted:
+			return  # neither is counted here
+		a_wins_ties = MateOverlap.first_keeps(a_aln.query_name)
+		# the stretch where the mates can overlap, up to the last variant base
+		overlap_start, last_base = b_aln.reference_start, start + n_bases - 1
+		gapped = (MateOverlap._gap(a_aln.cigartuples, a_aln.reference_start, overlap_start, last_base) or
+				  MateOverlap._gap(b_aln.cigartuples, b_aln.reference_start, overlap_start, last_base))
+		if not gapped:
+			# with no deletion or intron between the start of the overlap and
+			# the variant, both mates step through it together, so each base
+			# is compared to the other mate's base at the same position
+			if b_aln.reference_start >= a_aln.reference_end:
+				return  # mates don't overlap
+			a_seq, b_seq = a_aln.query_sequence, b_aln.query_sequence
+			for i in range(n_bases):
+				a_qi, b_qi = a_idx[i], b_idx[i]  # query index of variant base i
+				if a_qi is not None and b_qi is not None:
+					a_quals[i], b_quals[i] = MateOverlap._resolve(
+						a_seq[a_qi] == b_seq[b_qi], a_quals[i], b_quals[i], a_wins_ties)
+			return
+		# otherwise a deletion shifts which bases htslib compares, and can
+		# lower bases not covered by the other mate: walk it as htslib does
+		MateOverlap._tweak_walk(mate_a, mate_b, start, n_bases, a_wins_ties)
+
+	@staticmethod
+	def _gap(cigar, ref_start, lo, hi):
+		"""
+		:param cigar, ref_start: the read's cigartuples and reference_start
+		:return: does the read have a deletion or intron touching reference
+		 positions lo..hi
+		"""
+		for op, length, ref_pos, _ in cigar_ops(cigar, ref_start):
+			if ref_pos > hi:
+				return False
+			if op in REF_ONLY_OPS and ref_pos + length > lo:
+				return True
+		return False
+
+	@staticmethod
+	def _resolve(same, qual_a, qual_b, a_wins_ties):
+		"""new qualities (a, b) for one base covered by both mates"""
+		if same:  # agreement adds confidence, but only one mate counts it
+			qual = min(qual_a + qual_b, 200)
+			return (qual, 0) if a_wins_ties else (0, qual)
+		# bases disagree: trust the better one, at reduced quality
+		if qual_a > qual_b:
+			return int(0.8 * qual_a), 0
+		if qual_a < qual_b:
+			return 0, int(0.8 * qual_b)
+		return (int(0.8 * qual_a), 0) if a_wins_ties else (0, int(0.8 * qual_b))
+
+	@staticmethod
+	def _tweak_walk(mate_a, mate_b, start, n_bases, a_wins_ties):
+		"""tweak_overlap_quality() for mates with deletions or introns"""
+		a_aln, _, a_idx, a_site_quals = mate_a
+		b_aln, _, b_idx, b_site_quals = mate_b
+		a_start, b_start = a_aln.reference_start, b_aln.reference_start
+		a_seq, b_seq = a_aln.query_sequence, b_aln.query_sequence
+		a_len, b_len = a_aln.query_length, b_aln.query_length
+		last_base = start + n_bases - 1
+		# qualities at the variant bases, keyed by query index, so they can be
+		# looked up as the cursors pass them
+		a_quals = {i: q for i, q in zip(a_idx, a_site_quals) if i is not None}
+		b_quals = {i: q for i, q in zip(b_idx, b_site_quals) if i is not None}
+
+		def lowered(qual, keeps):
+			"""a base across the other mate's deletion: 80% if it keeps the base, else 0"""
+			return int(0.8 * qual) if keeps else 0
+
+		# Step both reads base by base from where b starts. next_ref is the
+		# next reference position to compare, and neither cursor goes back.
+		# a_status / b_status are the cursors' return codes: 0 while on an
+		# aligned base, negative once off the end of the read
+		cur_a, cur_b = _CigarCursor(a_aln.cigartuples), _CigarCursor(b_aln.cigartuples)
+		next_ref = b_start
+		a_status = cur_a.set(next_ref - a_start)
+		if a_status < 0:
+			return
+		b_status = cur_b.set(0)
+		if b_status < 0:
+			return
+		while True:
+			# bring each cursor up to next_ref
+			while a_status >= 0 and cur_a.iref >= 0 and cur_a.iref < next_ref - a_start:
+				a_status = cur_a.next()
+			if a_status < 0:
+				break
+			while b_status >= 0 and cur_b.iref >= 0 and cur_b.iref < next_ref - b_start:
+				b_status = cur_b.next()
+			if b_status < 0:
+				break
+			# where each cursor is, as a reference position
+			a_ref, b_ref = cur_a.iref + a_start, cur_b.iref + b_start
+			if min(a_ref, b_ref) > last_base:
+				break  # past the variant, nothing more there can change
+			next_ref = max(next_ref, a_ref, b_ref) + 1
+			if a_ref != b_ref:
+				# the mates landed on different positions: one skipped a gap
+				if a_ref < b_ref and cur_b.after_deletion():
+					# deletion in b: lower a's bases across it
+					while True:
+						if cur_a.iseq in a_quals:
+							a_quals[cur_a.iseq] = lowered(a_quals[cur_a.iseq], a_wins_ties)
+						a_status = cur_a.next()
+						if a_status < 0 or cur_a.iref + a_start >= b_ref:
+							break
+					if a_status < 0:
+						break
+				elif cur_a.after_deletion():
+					# deletion in a: lower b's bases across it
+					while True:
+						if cur_b.iseq in b_quals:
+							b_quals[cur_b.iseq] = lowered(b_quals[cur_b.iseq], not a_wins_ties)
+						b_status = cur_b.next()
+						if b_status < 0 or cur_b.iref + b_start >= a_ref:
+							break
+					if b_status < 0:
+						break
+				else:
+					continue  # eg an intron, htslib skips these
+			if cur_a.iseq > a_len or cur_b.iseq > b_len:
+				break
+			# both on the same position: resolve it, if it's a variant base
+			# (other bases' qualities are left alone, as they aren't used)
+			a_qi, b_qi = cur_a.iseq, cur_b.iseq
+			if a_qi in a_quals or b_qi in b_quals:
+				qual_a = a_quals.get(a_qi, _full_qual(a_aln, a_qi))
+				qual_b = b_quals.get(b_qi, _full_qual(b_aln, b_qi))
+				qual_a, qual_b = MateOverlap._resolve(a_seq[a_qi] == b_seq[b_qi],
+													  qual_a, qual_b, a_wins_ties)
+				if a_qi in a_quals:
+					a_quals[a_qi] = qual_a
+				if b_qi in b_quals:
+					b_quals[b_qi] = qual_b
+		# write the tweaked site qualities back, in variant-base order
+		mate_a[3] = [None if i is None else a_quals[i] for i in a_idx]
+		mate_b[3] = [None if i is None else b_quals[i] for i in b_idx]
+
+
+def _full_qual(aln, i):
+	"""original base quality at query index i (255 if none stored)"""
+	quals = aln.query_qualities
+	return 255 if quals is None else quals[i]
 
 
 # reads skipped in atac mode: secondary, QC fail, duplicate
