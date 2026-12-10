@@ -160,8 +160,9 @@ class GenomicPosition:
 		mapq = int(mapq)
 
 		def keep(aln):
-			# cheap filters - remove reads before spending the time to look at the allele
-			if aln.mapping_quality < mapq:
+			# cheap filters, remove reads before spending the time to look at the allele
+			# An unmapped read can be placed at its mate's position, with no CIGAR
+			if aln.is_unmapped or aln.mapping_quality < mapq:
 				return False
 			if aln.flag & (ATAC_SKIP_FLAGS if atac else QC_FAIL):
 				return False
