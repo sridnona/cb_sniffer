@@ -164,7 +164,7 @@ class GenomicPosition:
 			# An unmapped read can be placed at its mate's position, with no CIGAR
 			if aln.is_unmapped or aln.mapping_quality < mapq:
 				return False
-			if aln.flag & (ATAC_SKIP_FLAGS if atac else QC_FAIL):
+			if aln.flag & (ATAC_SKIP_FLAGS if atac else SKIP_FLAGS):
 				return False
 			try:
 				# only look at known good barcodes
@@ -1140,18 +1140,20 @@ def _full_qual(aln, i):
 	return 255 if quals is None else quals[i]
 
 
-# reads that failed platform/vendor quality checks, skipped in every mode
-QC_FAIL = 0x200
-# reads skipped in atac mode: secondary, QC fail, duplicate
-ATAC_SKIP_FLAGS = 0x100 | QC_FAIL | 0x400
+# reads skipped in every mode: secondary (another, lower-scoring placement of a
+# read, i.e. a multi-mapper) and QC fail
+SKIP_FLAGS = 0x100 | 0x200
+# reads skipped in atac mode: also duplicates
+ATAC_SKIP_FLAGS = SKIP_FLAGS | 0x400
 
 
 def read_once(calls):
 	"""
-	Keep one call per read at a site. Reads split into several alignments
-	(supplementary, or secondary) could otherwise be counted more than once.
-	The primary alignment's call wins; a supplementary or secondary one is 
-        used only when the primary has no coverage of the variant site
+	Keep one call per read at a site. A read split into several alignments
+	(primary plus supplementary) could otherwise be counted more than once.
+	The primary alignment's call wins; a supplementary one is used only when
+	the primary doesn't cover the variant site. Secondary alignments never get
+	here: they are filtered out earlier, in count_barcodes
 	:param calls: iterable of (alignment, allele)
 	:return: list of (alignment, allele), in the order first seen
 	"""
@@ -1159,7 +1161,7 @@ def read_once(calls):
 	for aln, allele in calls:
 		# read name and which mate it is
 		key = (aln.query_name, aln.flag & 0xC0)
-		rank = 2 if aln.is_secondary else 1 if aln.is_supplementary else 0
+		rank = 1 if aln.is_supplementary else 0
 		if key not in best or rank < best[key][0]:
 			best[key] = (rank, aln, allele)
 	return [(aln, allele) for _, aln, allele in best.values()]

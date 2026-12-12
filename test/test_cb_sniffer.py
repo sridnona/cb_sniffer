@@ -1175,13 +1175,13 @@ def test_read_once():
 		(aln('a', 0), 'alt'),
 		(aln('b', r1), 'alt'),           # mates are different reads: both kept
 		(aln('b', r2 | 0x800), 'ref'),
-		(aln('c', 0x100), 'ref'),        # secondary loses to supplementary
+		(aln('c', 0), 'ref'),            # primary first, then a supplementary: primary still wins
 		(aln('c', 0x800), 'alt'),
 		(aln('d', 0x800), 'alt'),        # supplementary only: kept
 	]
 	assert [(a.query_name, a.flag, x) for a, x in read_once(calls)] == [
 		('a', 0, 'alt'), ('b', r1, 'alt'), ('b', r2 | 0x800, 'ref'),
-		('c', 0x800, 'alt'), ('d', 0x800, 'alt')]
+		('c', 0, 'ref'), ('d', 0x800, 'alt')]
 
 
 # all A except a C at 1-based 90 and a G at 110, so a 40-base read at 81-120
@@ -1241,6 +1241,26 @@ def test_qcfail_skipped_without_atac(tmp_path, kind):
 						atac_del_read('r3', 'CELL2-1', 0, False))
 		line, refseq = '1\t100\t100\tA\t-\tg\tdeletion', ATAC_DEL_REF
 	reads = [with_umi(alt, 'U1'), with_umi(qc, 'U2'), with_umi(ref, 'U3')]  # QC-fail alt read skipped
+	result, rows = run_atac(tmp_path, reads, line, opts=(), refseq=refseq)
+	assert result.returncode == 0, result.stderr
+	assert (rows[0]['UB_DEPTH'], rows[0]['UB_ALT'], rows[0]['CB_barcodes']) == ('2', '1', 'CELL1-1')
+
+
+@pytest.mark.parametrize('kind', ['snv', 'deletion'])
+def test_secondary_skipped_without_atac(tmp_path, kind):
+	"""
+	secondary alignments (multi-mapper placements) are skipped in scRNA mode
+	too, even when the read has no primary alignment covering the site
+	"""
+	if kind == 'snv':
+		alt, sec, ref = (atac_read('r1', 'CELL1-1', True), atac_read('sec', 'CELL2-1', True, 0x100),
+						 atac_read('r3', 'CELL2-1', False))
+		line, refseq = '1\t100\t100\tA\tC\tg\tsnp', 'A' * 1000
+	else:
+		alt, sec, ref = (atac_del_read('r1', 'CELL1-1', 0, True), atac_del_read('sec', 'CELL2-1', 0x100, True),
+						 atac_del_read('r3', 'CELL2-1', 0, False))
+		line, refseq = '1\t100\t100\tA\t-\tg\tdeletion', ATAC_DEL_REF
+	reads = [with_umi(alt, 'U1'), with_umi(sec, 'U2'), with_umi(ref, 'U3')]  # secondary alt read skipped
 	result, rows = run_atac(tmp_path, reads, line, opts=(), refseq=refseq)
 	assert result.returncode == 0, result.stderr
 	assert (rows[0]['UB_DEPTH'], rows[0]['UB_ALT'], rows[0]['CB_barcodes']) == ('2', '1', 'CELL1-1')
