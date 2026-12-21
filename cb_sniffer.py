@@ -1,7 +1,10 @@
+from array import array
 from collections import Counter, defaultdict
 import gzip
+import io
 import itertools
 import os
+import re
 import pysam
 from Bio.Align import PairwiseAligner
 import logging as logger
@@ -303,7 +306,7 @@ class GenomicPosition:
 			if allele in ('ref', 'alt'):  # 'other' is a third allele: neither
 				yield aln, allele
 
-	def consensus_calling(self,total_barcodes, ub_counts, wt, wu, wc):
+	def consensus_calling(self,total_barcodes, ub_counts, wt, wu, wc, matrix=None):
 		"""
 
 		:param total_barcodes: list of all the barcodes at variant pos
@@ -311,6 +314,7 @@ class GenomicPosition:
 		:param wt: file handle to write vaf information for each variant
 		:param wu: file handle to write CB:UB information for each variant
 		:param wc: file handle to write CB information for each variant
+		:param matrix: MatrixOutput to add this variant's cells to, if any
 		:return: variant information
 
 		"""
@@ -375,6 +379,8 @@ class GenomicPosition:
 			else:
 				d[utags.split(':')[0]]['ref'] += un1ref
 				d[utags.split(':')[0]]['alt'] += un1alt
+		if matrix is not None:
+			matrix.add(self, d)
 		uni_alt = []
 		tuni_alt = []
 		CBuniq_barcodes_raw = []
@@ -1366,6 +1372,106 @@ def read_variants(path, pass_only=False):
 				yield x
 
 
+class MatrixOutput:
+	"""
+	Ref and alt UMI counts per variant and cell, written as two 10x-style
+	folders that Seurat's Read10X() and scanpy's read_10x_mtx() can load.
+	Rows are variants in the order added, columns are all the given barcodes
+	"""
+	FILES = ('matrix.mtx.gz', 'barcodes.tsv.gz', 'features.tsv.gz')
+
+	def __init__(self, folder, barcodes):
+		"""
+		:param folder: output folder. Files left there by an earlier run are
+		 removed, so a run that fails can't leave an old matrix next to new tables
+		:param barcodes: good barcodes, in the order of the matrix columns
+		"""
+		self.folder = folder
+		self.barcodes = list(barcodes)
+		self.column = {b: i for i, b in enumerate(self.barcodes, 1)}
+		self.variants = []
+		# rows, columns and counts. The number of entries comes first in the
+		# file, so they're held (compactly) until the end
+		self.entries = {allele: (array('i'), array('i'), array('i')) for allele in ('alt', 'ref')}
+		old = [os.path.join(folder, allele, f) for allele in self.entries for f in self.FILES]
+		for path in old + [os.path.join(folder, 'variants.tsv')]:
+			if os.path.exists(path):
+				os.remove(path)
+
+	def add(self, variant, cells):
+		"""
+		:param variant: GenomicPosition
+		:param cells: dict of barcode -> {'ref': UMIs, 'alt': UMIs}
+		"""
+		self.variants.append(variant)
+		for cb in sorted(cells, key=self.column.__getitem__):
+			for allele, (rows, cols, counts) in self.entries.items():
+				if cells[cb][allele]:
+					rows.append(len(self.variants))
+					cols.append(self.column[cb])
+					counts.append(cells[cb][allele])
+
+	def write(self):
+		ids = unique_names('{}:{}:{}>{}'.format(x.chrm, x.start, x.ref, x.alt)
+						   for x in self.variants)
+		# Seurat replaces these characters in feature names; doing it here
+		# keeps the names the same everywhere
+		names = unique_names(re.sub('[_|]', '-', i) for i in ids)
+		for allele, (rows, cols, counts) in self.entries.items():
+			path = os.path.join(self.folder, allele)
+			os.makedirs(path, exist_ok=True)
+			write_gzip(os.path.join(path, 'barcodes.tsv.gz'), (b + '\n' for b in self.barcodes))
+			write_gzip(os.path.join(path, 'features.tsv.gz'),
+					   ('{}\t{}\tCustom\n'.format(i, n) for i, n in zip(ids, names)))
+			header = ('%%MatrixMarket matrix coordinate integer general\n',
+					  '{} {} {}\n'.format(len(names), len(self.barcodes), len(rows)))
+			write_gzip(os.path.join(path, 'matrix.mtx.gz'), itertools.chain(
+				header, ('{} {} {}\n'.format(*e) for e in zip(rows, cols, counts))))
+		with open(os.path.join(self.folder, 'variants.tsv'), 'w') as f:
+			f.write('name\tchrm\tstart\tend\tref\talt\ttype\tgene\n')
+			for name, x in zip(names, self.variants):
+				f.write('{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n'.format(
+					name, x.chrm, x.start, x.end, x.ref, x.alt, x.event, x.gene))
+
+
+def unique_names(names):
+	"""
+	:return: list of names, with .1, .2, ... added to repeats, skipping any
+	 that would match another name
+	"""
+	names = list(names)
+	taken, seen, out = set(names), set(), []
+	for name in names:
+		new, i = name, 0
+		while new in seen or (i and new in taken):
+			i += 1
+			new = '{}.{}'.format(name, i)
+		seen.add(new)
+		out.append(new)
+	return out
+
+
+def write_gzip(path, lines):
+	"""write text lines gzipped, with no timestamp so the same input gives the same file"""
+	with open(path, 'wb') as raw, gzip.GzipFile('', 'wb', fileobj=raw, mtime=0) as gz, \
+			io.TextIOWrapper(gz, newline='\n') as f:
+		f.writelines(lines)
+
+
+def check_matrix_barcodes(path, barcodes):
+	"""
+	:param path: barcodes file
+	:param barcodes: dict of the barcodes read from it
+	"""
+	for b in barcodes:
+		if ':' in b:  # CB:UMI is split on the first colon
+			die("{}: barcode {!r} contains ':', which --write-mtx can't handle".format(path, b))
+	with open_text(path) as f:
+		repeats = sum(1 for line in f if line.strip()) - len(barcodes)
+	if repeats:
+		warn("{}: {} repeated barcode(s); each barcode gets one matrix column".format(path, repeats))
+
+
 if __name__ == '__main__':
 	parser = argparse.ArgumentParser(description='Parse CB barcodes from Single cell rna seq data')
 	parser.add_argument('bam_file', help='BAM or CRAM file')
@@ -1389,6 +1495,9 @@ if __name__ == '__main__':
 						help='scATAC BAM (no UB/UMI tags): count each fragment (read pair) '
 							 'once in place of a UMI, and skip duplicate, secondary '
 							 'and QC-fail reads')
+	parser.add_argument("--write-mtx", action='store_true',
+						help='also write the ref and alt counts per cell as 10x-style '
+							 'matrix folders, for Seurat and scanpy, in <upn>_matrix/')
 
 	args = parser.parse_args()
 
@@ -1414,6 +1523,8 @@ if __name__ == '__main__':
 
 	bars = GenomicPosition.good_barcodes(barcodes_good)
 	logger.info("Number of good barcodes:\t{}".format(len(bars)))
+	if args.write_mtx:
+		check_matrix_barcodes(barcodes_good, bars)
 	bam = pysam.AlignmentFile(bam_file, 'rc' if cram else 'rb',  # opened once for all variants
 							  reference_filename=args.reference if cram else None)
 	# checked up front, so a bad chromosome can't stop the run partway through
@@ -1427,6 +1538,7 @@ if __name__ == '__main__':
 	if umis and args.atac:
 		warn("{}: --atac given, but reads have UB (UMI) tags; is this a scRNA BAM? "
 			 "Counting fragments, not UMIs".format(bam_file))
+	matrix = MatrixOutput(outfile + '_matrix', bars) if args.write_mtx else None
 	with bam, open(outfile + '_AllCounts.tsv', 'w+') as var, \
 			open(outfile + '_counts_CB.tsv', 'w+') as CB, \
 			open(outfile + '_counts_UB.tsv', 'w+') as UB:
@@ -1454,7 +1566,10 @@ if __name__ == '__main__':
 				continue
 			barcode_counts = x.count_barcodes(bam, bars, mq, bq, fasta, args.atac)
 			# print(check_classify[0])
-			counters = x.consensus_calling(barcode_counts[0], barcode_counts[1], var, UB, CB)
+			counters = x.consensus_calling(barcode_counts[0], barcode_counts[1], var, UB, CB, matrix)
+
+	if matrix is not None:
+		matrix.write()
 
 logger.info("end process")
 

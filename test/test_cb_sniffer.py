@@ -28,7 +28,8 @@ BARCODES = os.path.join(TEST_DIR, 'barcodes.tsv')
 
 sys.path.insert(0, REPO_DIR)
 from cb_sniffer import (GenomicPosition, is_vcf, read_variants, left_align, right_align,  # noqa: E402
-						local_score, Haplotypes, RefWindow, complex_span, low_quals, mask_low_quality)
+						local_score, Haplotypes, RefWindow, complex_span, low_quals, mask_low_quality,
+						MatrixOutput, unique_names)
 
 DEL, INS, SNV, SNV_MQ, NOCOV, MNP = 12904213, 13562395, 13625741, 15268954, 10000001, 10066353
 # start position of each site in variants_vcf.tsv -> the same site in variants.tsv
@@ -1614,3 +1615,187 @@ def test_snp_reads_match_pileup(tmp_path, seed):
 	assert all(results[k] for k in results if k[2] == 1)
 	# overlapping mates did change some calls, so that logic was tested
 	assert any(results[k] != results[k[:3] + (False,)] for k in results if k[3])
+
+
+# --write-mtx
+
+MATRIX_FILES = ['alt/barcodes.tsv.gz', 'alt/features.tsv.gz', 'alt/matrix.mtx.gz',
+				'ref/barcodes.tsv.gz', 'ref/features.tsv.gz', 'ref/matrix.mtx.gz', 'variants.tsv']
+
+
+def read_matrix(folder):
+	"""
+	:return: dict with barcodes, features (list of the 3 columns), variants
+	 (rows of variants.tsv), and alt and ref (dict of (row, barcode) -> count,
+	 rows counted from 0), after checking the files agree with each other
+	"""
+	import gzip
+	folder = str(folder)
+	found = sorted(os.path.relpath(os.path.join(d, f), folder)
+				   for d, _, files in os.walk(folder) for f in files)
+	assert found == MATRIX_FILES
+	def lines(*path):
+		with gzip.open(os.path.join(folder, *path), 'rt') as f:
+			return f.read().splitlines()
+	out = {'barcodes': lines('alt', 'barcodes.tsv.gz'),
+		   'features': [x.split('\t') for x in lines('alt', 'features.tsv.gz')],
+		   'variants': read_tsv(os.path.join(folder, 'variants.tsv'))}
+	assert lines('ref', 'barcodes.tsv.gz') == out['barcodes']
+	assert [x.split('\t') for x in lines('ref', 'features.tsv.gz')] == out['features']
+	assert [v['name'] for v in out['variants']] == [f[1] for f in out['features']]
+	for allele in ('alt', 'ref'):
+		banner, dims, *entries = lines(allele, 'matrix.mtx.gz')
+		assert banner == '%%MatrixMarket matrix coordinate integer general'
+		assert [int(x) for x in dims.split()] == [
+			len(out['features']), len(out['barcodes']), len(entries)]
+		out[allele] = {}
+		for row, col, count in (map(int, e.split()) for e in entries):
+			assert row >= 1 and col >= 1 and count >= 1
+			out[allele][row - 1, out['barcodes'][col - 1]] = count
+		assert len(out[allele]) == len(entries)
+	return out
+
+
+def check_matrix(m, tables):
+	"""the matrix holds the counts in _counts_CB.tsv, one row per _AllCounts.tsv row"""
+	def key(row, chrm):
+		return (row[chrm],) + tuple(row[c] for c in ('start', 'end', 'ref', 'alt', 'type', 'gene'))
+	sites = [key(r, 'chr') for r in tables['AllCounts']]
+	assert [key(v, 'chrm') for v in m['variants']] == sites
+	for i, row in enumerate(tables['AllCounts']):
+		alt, ref = (sum(n for (j, _), n in m[a].items() if j == i) for a in ('alt', 'ref'))
+		assert (alt, alt + ref) == (int(row['UB_ALT']), int(row['UB_DEPTH']))
+	for allele in ('alt', 'ref'):
+		# a variant listed twice has its cells listed twice too
+		found = sorted((sites[i], cb, n) for (i, cb), n in m[allele].items())
+		assert found == sorted((key(r, 'chrm'), r['barcode'], int(r[allele + '_count']))
+							   for r in tables['counts_CB'] if int(r[allele + '_count']))
+
+
+def barcode_list(path=BARCODES):
+	return open(path).read().split()
+
+
+def test_no_matrix_by_default(tmp_path):
+	run(tmp_path)
+	assert not (tmp_path / 'out_matrix').exists()
+
+
+def test_matrix_matches_the_tables(tmp_path):
+	tables = run(tmp_path, '--write-mtx')
+	m = read_matrix(tmp_path / 'out_matrix')
+	check_matrix(m, tables)
+	assert m['barcodes'] == barcode_list()  # all of them, in file order
+	assert len({cb for a in ('alt', 'ref') for _, cb in m[a]}) < len(m['barcodes'])
+	assert m['features'][2] == ['1:13625741:T>C', '1:13625741:T>C', 'Custom']
+	assert m['features'][0][0] == '1:12904213:C>-'
+	assert m['alt'] and m['ref']
+	assert not [k for a in ('alt', 'ref') for k in m[a] if k[0] == 4]  # no coverage: an empty row
+
+
+def test_tables_are_the_same_with_the_matrix(tmp_path):
+	run(tmp_path, prefix='a')
+	run(tmp_path, '--write-mtx', prefix='b')
+	for name in ('AllCounts', 'counts_CB', 'counts_UB'):
+		assert (tmp_path / 'a_{}.tsv'.format(name)).read_bytes() == \
+			(tmp_path / 'b_{}.tsv'.format(name)).read_bytes()
+
+
+def test_matrix_rows_for_vcf(tmp_path):
+	"""symbolic alleles get no row; each ALT of a multi-allelic record gets its own"""
+	tables = run(tmp_path, '--write-mtx', variants=VCF)
+	m = read_matrix(tmp_path / 'out_matrix')
+	check_matrix(m, tables)
+	assert not any('<' in v['alt'] for v in m['variants'])
+
+
+def test_matrix_rows_for_repeated_and_unchanged_variants(tmp_path):
+	"""a variant listed twice gets two rows with different names, ref == alt gets none"""
+	line = '1\t13625741\t13625741\tT\t{}\tLactb2\tsnp\n'
+	(tmp_path / 'v.tsv').write_text(line.format('C') + line.format('T') + line.format('G') + line.format('C'))
+	tables = run(tmp_path, '--write-mtx', variants=str(tmp_path / 'v.tsv'))
+	m = read_matrix(tmp_path / 'out_matrix')
+	check_matrix(m, tables)
+	assert [f[0] for f in m['features']] == ['1:13625741:T>C', '1:13625741:T>G', '1:13625741:T>C.1']
+
+
+def test_matrix_with_no_coverage(tmp_path):
+	(tmp_path / 'v.tsv').write_text('1\t10000001\t10000001\tT\tG\tnone\tno_coverage\n')
+	run(tmp_path, '--write-mtx', variants=str(tmp_path / 'v.tsv'))
+	m = read_matrix(tmp_path / 'out_matrix')
+	assert (len(m['features']), m['alt'], m['ref']) == (1, {}, {})
+
+
+def test_matrix_atac(tmp_path):
+	"""fragments, not UMIs; a cell whose only fragment is ambiguous has no entry"""
+	reads = ATAC_SNV_READS + mates('fragE', 'CELL3-1', True, False)
+	result, rows = run_atac(tmp_path, reads, opts=('--atac', '--write-mtx'))
+	assert result.returncode == 0, result.stderr
+	tables = {n: read_tsv(str(tmp_path / 'out_{}.tsv'.format(n))) for n in ('AllCounts', 'counts_CB')}
+	m = read_matrix(tmp_path / 'out_matrix')
+	check_matrix(m, tables)
+	assert m['alt'][0, 'CELL1-1'] == 2 and m['ref'] == {(0, 'CELL2-1'): 1}
+
+
+def test_matrix_is_reproducible_and_replaces_old_files(tmp_path):
+	run(tmp_path, '--write-mtx')
+	folder = tmp_path / 'out_matrix'
+	first = {f: (folder / f).read_bytes() for f in MATRIX_FILES}
+	run(tmp_path, '--write-mtx', variants=VCF)
+	assert (folder / 'variants.tsv').read_bytes() != first['variants.tsv']
+	(folder / 'notes.txt').write_text('keep me')
+	run(tmp_path, '--write-mtx')
+	assert {f: (folder / f).read_bytes() for f in MATRIX_FILES} == first
+	assert (folder / 'notes.txt').read_text() == 'keep me'
+
+
+def test_new_matrix_output_removes_old_files(tmp_path):
+	"""so a run that stops partway can't leave the last run's matrix behind"""
+	old, notes = tmp_path / 'm' / 'alt' / 'matrix.mtx.gz', tmp_path / 'm' / 'alt' / 'notes.txt'
+	old.parent.mkdir(parents=True)
+	old.write_text('old')
+	notes.write_text('keep me')
+	MatrixOutput(str(tmp_path / 'm'), {'A-1': 1})
+	assert not old.exists() and notes.exists()
+
+
+def test_matrix_names(tmp_path):
+	"""_ and | become - in the second column, the one Seurat and scanpy use"""
+	out = MatrixOutput(str(tmp_path / 'm'), {'B-1': 1, 'A-1': 1})
+	x = variant('A', 'G')
+	x.chrm = 'chrUn_KI1|v1'
+	out.add(x, {'A-1': {'ref': 0, 'alt': 2}, 'B-1': {'ref': 0, 'alt': 0}})
+	out.write()
+	m = read_matrix(tmp_path / 'm')
+	assert m['features'] == [['chrUn_KI1|v1:100:A>G', 'chrUn-KI1-v1:100:A>G', 'Custom']]
+	assert (m['barcodes'], m['alt'], m['ref']) == (['B-1', 'A-1'], {(0, 'A-1'): 2}, {})
+
+
+@pytest.mark.parametrize('names,expected', [
+	(['a', 'b'], ['a', 'b']),
+	(['a', 'a', 'a'], ['a', 'a.1', 'a.2']),
+	(['a', 'a', 'a.1'], ['a', 'a.2', 'a.1']),
+	(['a.1', 'a', 'a'], ['a.1', 'a', 'a.2']),
+	([], []),
+])
+def test_unique_names(names, expected):
+	assert unique_names(names) == expected
+
+
+def run_with_barcodes(tmp_path, barcodes, *opts):
+	(tmp_path / 'bc.tsv').write_text(''.join(b + '\n' for b in barcodes))
+	return subprocess.run([sys.executable, SCRIPT, '-r', REFERENCE, *opts, BAM, VARIANTS, 'bc.tsv', 'out'],
+						  cwd=str(tmp_path), capture_output=True, text=True)
+
+
+def test_repeated_barcodes_warn(tmp_path):
+	barcodes = barcode_list()
+	result = run_with_barcodes(tmp_path, barcodes + barcodes[:2], '--write-mtx')
+	assert result.returncode == 0 and '2 repeated barcode(s)' in result.stderr
+	assert read_matrix(tmp_path / 'out_matrix')['barcodes'] == barcodes
+
+
+def test_barcode_with_a_colon_dies(tmp_path):
+	result = run_with_barcodes(tmp_path, barcode_list() + ['A:B'], '--write-mtx')
+	assert result.returncode == 1 and "'A:B' contains ':'" in result.stderr
+	assert not list(tmp_path.glob('out_*'))

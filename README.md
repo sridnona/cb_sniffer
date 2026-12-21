@@ -9,7 +9,7 @@ Usage
 ```{shell}
 python3 cb_sniffer.py -h
 usage: cb_sniffer.py [-h] [-mq MAPQ] [-bq BASEQ] -r REFERENCE [--pass-only]
-                     [--atac]
+                     [--atac] [--write-mtx]
                      bam_file variant_file barcodes upn
 
 Parse CB barcodes from Single cell rna seq data
@@ -38,6 +38,9 @@ options:
   --atac                scATAC BAM (no UB/UMI tags): count each fragment (read
                         pair) once in place of a UMI, and skip duplicate,
                         secondary and QC-fail reads
+  --write-mtx           also write the ref and alt counts per cell as
+                        10x-style matrix folders, for Seurat and scanpy, in
+                        <upn>_matrix/
 
 ```
 #### BAM or CRAM
@@ -125,12 +128,178 @@ AAACCTGCATAAGACA-1
     1. variant list with barcodes supporting a variant :_AllCounts.tsv
     2. read counts for Chromium cellular barcode sequence(CB_tag) : _counts_CB.tsv
     3. read counts for Chromium molecular barcode(UB_tag): _counts_UB.tsv (with --atac: per fragment)
+    4. with --write-mtx, ref and alt counts per cell as 10x-style matrix folders: _matrix/ (see below)
 
 
 * Additional info on tags
 [bam_tags](https://support.10xgenomics.com/single-cell-gene-expression/software/pipelines/latest/output/bam)
 
 
+### Matrix output for Seurat and scanpy (`--write-mtx`)
+
+`--write-mtx` also writes the per-cell counts as two 10x-style folders, in addition to the usual outputs:
+
+```
+sample_matrix/
+  alt/          matrix.mtx.gz, barcodes.tsv.gz, features.tsv.gz
+  ref/          same barcodes and features, ref counts
+  variants.tsv  one line per matrix row, with position, alleles, type and gene
+```
+
+Rows are variants, in the order of `_AllCounts.tsv`. Columns are all the barcodes you supplied, in file order. Values are UMIs (fragments with `--atac`), the same as in `_counts_CB.tsv`. Variants are named `chrom:start:ref>alt`, with any `_` or `|` changed to `-`.
+
+Always use both matrices. A cell with alt = 0 is ref only if ref > 0, and has no coverage if ref = 0.
+
+The code below matches cells by barcode and gives each cell one of four calls:
+
+| Call | Meaning |
+|---|---|
+| `mutant` | at least one alt UMI |
+| `ref only` | ref UMIs but no alt |
+| `no coverage` | in the barcode list, but no usable UMIs here |
+| `not tested` | in your object, but not in the barcode list |
+
+`ref only` does not mean wild type. With one or two UMIs, a heterozygous cell often shows only the ref allele.
+
+Barcodes must match exactly. If few cells are found, compare the names on each side: Cell Ranger barcodes end in `-1`, some tools remove it, and merging samples usually adds a prefix or suffix. Set `prefix` and `suffix` to match, or use the commented line if your object has no `-1`. For several samples, do this for each sample before merging, since the same barcode can occur in more than one.
+
+#### Seurat
+
+`obj` is your existing Seurat object.
+
+```r
+library(Seurat)
+library(Matrix)
+
+folder <- "sample_matrix"
+prefix <- ""    # e.g. "sampleA_" if your cell names look like sampleA_AAAC...-1
+suffix <- ""    # e.g. "_1" if merge() added one
+
+alt <- Read10X(file.path(folder, "alt"))
+ref <- Read10X(file.path(folder, "ref"))
+stopifnot(identical(dimnames(alt), dimnames(ref)))
+
+cells <- paste0(prefix, colnames(alt), suffix)
+# cells <- paste0(prefix, sub("-1$", "", colnames(alt)))   # obj has no "-1"
+colnames(alt) <- colnames(ref) <- cells
+
+# match by barcode; cells of obj missing from the matrix become empty columns
+tested <- colnames(obj) %in% cells
+message(sum(tested), " of ", ncol(obj), " cells found in ", folder)
+stopifnot("no barcodes match: check prefix, suffix and -1" = any(tested))
+align_cells <- function(m, cells) {
+  missing <- setdiff(cells, colnames(m))
+  empty <- sparseMatrix(i = integer(), j = integer(), x = numeric(),
+                        dims = c(nrow(m), length(missing)),
+                        dimnames = list(rownames(m), missing))
+  as(cbind(m, empty)[, cells, drop = FALSE], "CsparseMatrix")
+}
+alt <- align_cells(alt, colnames(obj))
+ref <- align_cells(ref, colnames(obj))
+
+# separate assays, so variants never mix with gene expression
+obj[["ALT"]] <- CreateAssayObject(counts = alt)
+obj[["REF"]] <- CreateAssayObject(counts = ref)
+
+# VAF and call for one variant
+v <- "1:13625741:T>C"
+a <- alt[v, ]
+r <- ref[v, ]
+obj$vaf <- ifelse(a + r > 0, a / (a + r), NA)
+obj$call <- ifelse(!tested, "not tested",
+            ifelse(a + r == 0, "no coverage",
+            ifelse(a > 0, "mutant", "ref only")))
+```
+
+To show the cells positive for that variant on the UMAP the object already has:
+
+```r
+colors <- c("mutant" = "#D55E00", "ref only" = "#0072B2",
+            "no coverage" = "gray80", "not tested" = "gray92")
+
+# mutant cells highlighted, all others gray
+DimPlot(obj, reduction = "umap",
+        cells.highlight = list(mutant = colnames(obj)[obj$call == "mutant"]),
+        cols.highlight = colors[["mutant"]], cols = "gray80", sizes.highlight = 1.5)
+
+# all four calls, with mutant cells drawn on top
+DimPlot(obj, reduction = "umap", group.by = "call", cols = colors,
+        order = c("mutant", "ref only"))
+```
+
+The second plot is the one to trust when mutant cells look confined to a few clusters: it shows whether the other clusters were covered at all. Use another reduction with `reduction = "tsne"`, and `FeaturePlot(obj, "vaf")` to color by VAF. For cells positive for any variant, use `colnames(obj)[colSums(alt) > 0]`. Don't normalize the ALT and REF assays.
+
+#### scanpy
+
+`adata` is your existing AnnData object.
+
+```python
+import numpy as np
+import pandas as pd
+import scanpy as sc
+from scipy import sparse
+
+folder = "sample_matrix"
+prefix = ""     # e.g. "sampleA_" if your cell names look like sampleA_AAAC...-1
+suffix = ""     # e.g. "-0" if anndata.concat(..., index_unique="-") added one
+
+# gex_only=False is required: these are not gene expression features
+alt = sc.read_10x_mtx(f"{folder}/alt", gex_only=False)
+ref = sc.read_10x_mtx(f"{folder}/ref", gex_only=False)
+assert alt.obs_names.equals(ref.obs_names) and alt.var_names.equals(ref.var_names)
+
+names = prefix + alt.obs_names + suffix
+# names = prefix + alt.obs_names.str.replace(r"-1$", "", regex=True)   # adata has no "-1"
+
+# match by barcode; cells of adata missing from the matrix become empty rows
+row = names.get_indexer(adata.obs_names)
+tested = row >= 0
+print(f"{tested.sum()} of {adata.n_obs} cells found in {folder}")
+assert tested.any(), "no barcodes match: check prefix, suffix and -1"
+pick = sparse.csr_matrix(
+    (np.ones(tested.sum(), dtype="float32"), (np.flatnonzero(tested), row[tested])),
+    shape=(adata.n_obs, alt.n_obs))
+alt_counts, ref_counts = (pick @ alt.X).tocsr(), (pick @ ref.X).tocsr()
+
+# a separate AnnData for variants: same cells as adata, one layer per allele
+info = pd.read_csv(f"{folder}/variants.tsv", sep="\t", index_col="name",
+                   dtype={"chrm": str}, keep_default_na=False)
+snv = sc.AnnData(alt_counts, obs=pd.DataFrame({"tested": tested}, index=adata.obs_names),
+                 var=info.loc[alt.var_names],
+                 layers={"alt": alt_counts, "ref": ref_counts})
+
+# or carry the counts inside adata; columns are named by adata.uns["variants"]
+adata.obsm["snv_alt"] = alt_counts
+adata.obsm["snv_ref"] = ref_counts
+adata.uns["variants"] = snv.var_names.to_numpy(dtype=str)
+
+# VAF and call for one variant
+v = "1:13625741:T>C"
+a = snv[:, v].layers["alt"].toarray().ravel()
+r = snv[:, v].layers["ref"].toarray().ravel()
+depth = a + r
+adata.obs["vaf"] = np.divide(a, depth, out=np.full(len(a), np.nan), where=depth > 0)
+adata.obs["call"] = pd.Categorical(
+    np.select([~tested, depth == 0, a > 0], ["not tested", "no coverage", "mutant"], "ref only"))
+```
+
+To show the cells positive for that variant on the UMAP already in `adata.obsm["X_umap"]`:
+
+```python
+colors = {"mutant": "#D55E00", "ref only": "#0072B2",
+          "no coverage": "#CCCCCC", "not tested": "#EBEBEB"}
+
+# mutant cells highlighted, all others gray
+sc.pl.umap(adata, color="call", groups=["mutant"], palette=colors, na_color="#CCCCCC")
+
+# all four calls, with mutant cells drawn on top
+on_top = np.argsort(adata.obs["call"].map(list(colors)[::-1].index).astype(int), kind="stable")
+sc.pl.umap(adata[on_top].copy(), color="call", palette=colors)
+```
+
+The second plot is the one to trust when mutant cells look confined to a few clusters: it shows whether the other clusters were covered at all. Use `sc.pl.umap(adata, color="vaf")` to color by VAF. For cells positive for any variant, use `np.asarray(alt_counts.sum(axis=1)).ravel() > 0`.
+
+The counts can't go in `adata.layers`, because layers must have the same genes as `adata`. To save the variant object, use `snv.write_h5ad("sample_snv.h5ad")`. Recent scanpy versions print a `FutureWarning` for `sc.read_10x_mtx`; `sc.io.read_10x_mtx` is the new name.
 
 Dependencies
 -------
