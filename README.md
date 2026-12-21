@@ -72,7 +72,7 @@ Either a VCF/BCF file (plain, gzipped or bgzipped, no index needed) or a tab-sep
 
 ##### TSV
 ```{shell}
-chrm	start	stop	ref	var	gene_name	trv_type
+chr	start	stop	ref	var	gene_name	trv_type
 19	4xxx	4xxx	G	A	gene_name	silent/misense/frame_shift  
 ```
 
@@ -90,16 +90,7 @@ Accepted `ref`/`var` notations (`start` and `stop` are 1-based and inclusive):
 | Insertion, VCF style | `A` / `AAC` | anchor base (VCF POS) | same as `start` |
 | Complex (unequal-length substitution) | `ACCT` / `GCGGGAAA` | first base | last base of `ref` |
 
-The run stops with an error naming the line if:
-- An allele isn't `-` or a string of `A`, `C`, `G`, `T` or `N` (any case). This includes `<DEL>` and `*`, which are only skipped in a VCF.
-- `start` is below 1, or `stop` doesn't match the table: with ref bases it must be `start` + ref length - 1. 0-based (BED-like) rows fail this check.
-
-Two kinds of 0-based rows can't be caught this way, so convert to 1-based coordinates first:
-- A dash-style insertion with `start` one too low (`start` = p-1, `stop` = p) is also a valid MAF row, for an insertion one base earlier. It is accepted without a warning.
-- A row with both `start` and `stop` one too low is only caught by the ref allele check (see [Reference](#reference--r-required)), which warns but still counts the variant. It says nothing for a dash-style insertion, or if the shifted bases happen to match `ref`.
-
-Shared padding bases are trimmed, so `TG` / `CG` is counted as the SNV `T` / `C`, and `ACCT` / `ACGGGAAT` as the complex variant `C` / `GGGAA` at the third base. A variant whose ref and alt are the same is skipped with a warning.
-For multi-base substitutions, only reads covering every base without a gap are counted, and every base must pass `-bq`: a single base below it drops the read.
+0-based coordintes or unsupported characters will cause an error.
 
 #### Reference (`-r`, required)
 An indexed FASTA (`samtools faidx`; bgzipped is fine): the reference the reads were aligned to. `-r` is now required. Earlier versions made it optional, and without it matched indels only at the exact position given.
