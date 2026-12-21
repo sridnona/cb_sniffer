@@ -1623,8 +1623,10 @@ class FakeFasta:
 	"""stands in for pysam.FastaFile, with one contig"""
 	def __init__(self, seq):
 		self.seq = seq
+		self.fetches = 0
 
 	def fetch(self, chrm, start, end):
+		self.fetches += 1
 		return self.seq[start:end]
 
 	def get_reference_length(self, chrm):
@@ -1660,13 +1662,17 @@ FLANK_SEQ = 'ACGTTGCAGT' * 300  # 3000 bases with no long repeat
 
 
 @pytest.mark.parametrize('n,start,warns', [
-	(900, 3450, False),   # the window reaches both ends
-	(1500, 3010, True),   # the repeat runs off its right side only
-	(1500, 4490, True),   # left side only
-	(3000, 4500, True),   # both
+	(900, 3450, False),    # the first window reaches both ends
+	(1500, 3010, False),   # the repeat runs off its right side only, so it's widened
+	(1500, 4490, False),   # left side only
+	(3000, 4500, False),   # both
+	(15000, 10500, False),
+	(9000, 3010, True),    # further than the widest window, on the right side only
+	(9000, 11990, True),   # left side only
+	(20000, 13000, True),  # both
 ])
 @pytest.mark.parametrize('ref,alt', [('A', '-'), ('-', 'A'), ('A', 'AAA')])
-def test_repeat_longer_than_the_window_warns(monkeypatch, ref, alt, n, start, warns):
+def test_repeat_longer_than_the_widest_window_warns(monkeypatch, ref, alt, n, start, warns):
 	refseq = FLANK_SEQ + 'C' + 'A' * n + 'C' + FLANK_SEQ
 	found = warnings_for(monkeypatch, refseq, ref, alt, start)
 	assert len(found) == warns
@@ -1674,8 +1680,8 @@ def test_repeat_longer_than_the_window_warns(monkeypatch, ref, alt, n, start, wa
 		assert 'runs past the reference' in found[0] and str(start) in found[0]
 
 
-@pytest.mark.parametrize('n,warns', [(900, False), (1500, True)])
-def test_complex_variant_longer_than_the_window_warns(monkeypatch, n, warns):
+@pytest.mark.parametrize('n,warns', [(900, False), (1500, False), (9000, True)])
+def test_complex_variant_longer_than_the_widest_window_warns(monkeypatch, n, warns):
 	"""T>GG at the last T of T...TG...G can be written far from its own position"""
 	refseq = FLANK_SEQ + 'T' * n + 'G' * n + FLANK_SEQ
 	found = warnings_for(monkeypatch, refseq, 'T', 'GG', len(FLANK_SEQ) + n)
@@ -1689,3 +1695,131 @@ def test_complex_variant_longer_than_the_window_warns(monkeypatch, n, warns):
 ])
 def test_repeat_at_the_end_of_a_contig_does_not_warn(monkeypatch, refseq, start):
 	assert warnings_for(monkeypatch, refseq, 'A', '-', start) == []
+
+
+@pytest.mark.parametrize('n,fetches', [
+	(1, 1), (500, 1),
+	(1960, 2),  # both ends are in the first window, but with few bases past them
+	(3000, 2), (6000, 3), (15000, 4),
+	(40000, 4),  # stops at MAX_PAD
+])
+def test_window_is_widened_only_for_long_repeats(monkeypatch, n, fetches):
+	monkeypatch.setattr(cb_sniffer, 'warn', lambda message: None)
+
+	class NoReads:
+		def fetch(self, *args):
+			return iter(())
+	fasta = FakeFasta(FLANK_SEQ + 'C' + 'A' * n + 'C' + FLANK_SEQ)
+	variant('A', '-', start=3002 + n // 2).count_barcodes(NoReads(), {}, fasta=fasta)
+	assert fasta.fetches == fetches
+
+
+@pytest.mark.parametrize('n', [900, 3000, 6000])
+@pytest.mark.parametrize('ref,alt,ref_len,ins', [('A', '-', 1, ''), ('-', 'A', 0, 'A')])
+def test_widened_window_finds_the_ends_of_the_repeat(n, ref, alt, ref_len, ins):
+	lo, hi = 3000, 3001 + n  # the Cs either side of the As
+	window = RefWindow(FakeFasta(FLANK_SEQ + 'C' + 'A' * n + 'C' + FLANK_SEQ), '1', 3500, 3501)
+	while window.cut_short(*variant(ref, alt, start=3500).repeat_bounds(window)[1:]):
+		assert window.widen()
+	assert variant(ref, alt, start=3500).repeat_bounds(window) == ((lo + 1, 'A', ref_len), lo, hi)
+
+
+# a 3000-base tandem repeat, further than the first window reaches
+UNIT = 'ACGGTCATTGCAGGCTTAACCGTATCGGAT'
+LONG_REPEAT = 'CC' + UNIT * 100 + 'TT'
+
+
+@pytest.mark.parametrize('kind', ['del', 'ins'])
+def test_long_reads_spanning_a_long_repeat(kind):
+	"""
+	reads that span the repeat are called wherever in it their indel was
+	aligned. Reads that end inside it can't show the variant, so aren't counted
+	"""
+	import pysam
+	refseq = FLANK_SEQ + LONG_REPEAT + FLANK_SEQ
+	first, size = len(FLANK_SEQ) + 2, len(UNIT)
+	last = first + size * 99  # start of the last copy
+	start, end = first - 300, last + size + 300
+
+	def read(name, units=0, at=None, start=start, end=end, clip=0):
+		"""a read with units copies added (or removed, if negative) at ref position at"""
+		at = at or end
+		change = units * size
+		seq = (refseq[start:at] + UNIT * max(units, 0) + refseq[at + max(-change, 0):end] + 'G' * clip)
+		cigar = [(0, at - start), (1 if change > 0 else 2, abs(change)), (0, end - at - max(-change, 0)), (4, clip)]
+		a = pysam.AlignedSegment()
+		a.query_name, a.query_sequence, a.reference_id, a.reference_start = name, seq, 0, start
+		a.cigartuples = [(op, n) for op, n in cigar if n]
+		a.mapping_quality = 60
+		a.query_qualities = pysam.qualitystring_to_array('F' * len(seq))
+		a.set_tag('CB', 'CELL')
+		a.set_tag('UB', name)
+		return a
+
+	one = -1 if kind == 'del' else 1
+	middle = first + size * 50
+	reads = [
+		read('ref'),
+		read('alt_left', one, first), read('alt_middle', one, middle), read('alt_right', one, last),
+		read('other_size', 2 * one, first), read('other_type', -one, middle),
+		read('short', start=middle, end=middle + 100),
+		read('short_alt', one, middle, start=middle - 60, end=middle + 60),
+		read('one_side', start=start, end=middle),   # spans one end of the repeat only
+		read('one_side_clipped', start=start, end=middle, clip=40),
+	]
+
+	class Reads:
+		def fetch(self, chrm, start, end):
+			return iter(reads)
+	v = variant(UNIT, '-', start=middle + 1) if kind == 'del' else variant('-', UNIT, start=middle)
+	_, counts = v.count_barcodes(Reads(), {'CELL'}, fasta=FakeFasta(refseq))
+	assert sorted(counts['ref']) == ['CELL:ref']
+	assert sorted(counts['alt']) == ['CELL:alt_left', 'CELL:alt_middle', 'CELL:alt_right']
+
+
+def homopolymer_warnings(monkeypatch, refseq, ref, alt, start):
+	found = []
+	monkeypatch.setattr(cb_sniffer, 'warn', found.append)
+	cb_sniffer.check_homopolymer(variant(ref, alt, start=start), FakeFasta(refseq))
+	return found
+
+
+@pytest.mark.parametrize('ref,alt,offset,n,warns', [
+	('A', '-', 1, 4, False), ('A', '-', 1, 5, True), ('A', '-', 5, 5, True),  # first and last base
+	('-', 'A', 0, 4, False), ('-', 'A', 0, 5, True), ('-', 'A', 5, 5, True),  # either side
+	('AA', '-', 2, 5, True), ('-', 'AAA', 3, 5, True),
+	('AAAAA', '-', 1, 5, True),                         # the whole run
+	('a', '-', 1, 5, True), ('-', 'a', 1, 5, True),
+	('-', 'G', 2, 8, False),                            # not the run's base
+	('CA', '-', 0, 8, False), ('-', 'AG', 2, 8, False),  # more than one base
+	('A', 'G', 2, 8, False), ('AA', 'G', 2, 8, False),  # not an insertion or deletion
+	('A', '-', 1500, 5000, True),                       # runs off the window
+])
+def test_homopolymer_warning(monkeypatch, ref, alt, offset, n, warns):
+	"""offset is the variant's position in the run, from 1"""
+	refseq = FLANK_SEQ + 'C' + 'A' * n + 'C' + FLANK_SEQ
+	found = homopolymer_warnings(monkeypatch, refseq, ref, alt, len(FLANK_SEQ) + 1 + offset)
+	assert len(found) == warns
+	if warns:
+		assert ('at least' in found[0]) == (n == 5000)
+		assert n == 5000 or 'a run of {} As'.format(n) in found[0]
+
+
+@pytest.mark.parametrize('ref,alt,offset', [('CAG', '-', 1), ('-', 'CAG', 0), ('AC', '-', 1)])
+def test_no_homopolymer_warning_in_other_repeats(monkeypatch, ref, alt, offset):
+	refseq = FLANK_SEQ + (ref + alt).strip('-') * 10 + FLANK_SEQ
+	assert homopolymer_warnings(monkeypatch, refseq, ref, alt, len(FLANK_SEQ) + offset) == []
+
+
+@pytest.mark.parametrize('length,warns', [(150, False), (600, False), (601, True), (900, True)])
+def test_homopolymer_warning_only_for_long_reads(tmp_path, length, warns):
+	"""the run of As at the variant is counted either way"""
+	refseq = ('ACGT' * 25)[:99] + 'C' + 'A' * 6 + 'C' + 'ACGT' * 223 + 'A'
+	reads = [('r1', 'CELL1-1', '{}M'.format(length), refseq[60:60 + length], 0, 'U1', 60),
+			 ('r2', 'CELL1-1', '43M1D{}M'.format(length - 43),
+			  refseq[60:103] + refseq[104:61 + length], 0, 'U2', 60)]
+	result, rows = run_atac(tmp_path, reads, '1\t101\t101\tA\t-\tg\tdel', opts=(), refseq=refseq)
+	assert result.returncode == 0, result.stderr
+	assert ('a run of 6 As' in result.stderr) == warns
+	assert (rows[0]['UB_DEPTH'], rows[0]['UB_ALT']) == ('2', '1')
+	assert ('a run of 6 As' in (tmp_path / 'out.log').read_text()) == warns
