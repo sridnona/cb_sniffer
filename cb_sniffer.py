@@ -290,6 +290,10 @@ class GenomicPosition:
 			right = right_align(p, seq, ref_len, ref)[0]
 			lo, hi = variant[0] - 1, right + ref_len  # ref bases flanking the repeat
 			haps = Haplotypes(ref, variant[0], ref_len, '' if ref_len else variant[1], lo, hi)
+		if ref.cut_short(lo, hi):
+			warn("the repeat this variant is in runs past the reference sequence "
+				 "loaded around it, so its reads may be missed or miscounted: "
+				 "{}\t{}\t{}\t{}".format(self.chrm, self.start, self.ref, self.alt))
 		# a read aligned just short of the repeat can still reach it with a soft clip
 		reach = len(seq) + FLANK
 		for aln in pile.fetch(self.chrm, max(0, lo - reach), hi + reach + 1):
@@ -439,13 +443,26 @@ class RefWindow:
 		self.start = max(0, start - pad)
 		self.seq = fasta.fetch(chrm, self.start, end + pad).upper()
 		self.end = self.start + len(self.seq)
+		self.contig_end = fasta.get_reference_length(chrm)
 
 	def base(self, i):
 		i -= self.start
 		return self.seq[i] if 0 <= i < len(self.seq) else None
 
 	def bases(self, i, n):
-		return self.seq[i - self.start:i - self.start + n]
+		""":return: n bases from i, leaving out any that are outside the window"""
+		# clamped: a negative index would wrap around to the window's other end
+		return self.seq[max(0, i - self.start):max(0, i - self.start + n)]
+
+	def cut_short(self, lo, hi):
+		"""
+		:param lo, hi: 0-based reference bases flanking the repeat a variant is
+		 in, from left_align() and right_align(), or complex_span()
+		:return: True if either was stopped by the edge of the window, so the
+		 repeat may carry on past it. The end of the contig doesn't count
+		"""
+		return ((lo <= self.start and self.start > 0) or
+				(hi >= self.end - 1 and self.end < self.contig_end))
 
 
 def left_align(p, seq, ref):

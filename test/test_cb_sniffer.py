@@ -27,6 +27,7 @@ REFERENCE = os.path.join(TEST_DIR, 'reference.fa.gz')  # N except +-3 kb around 
 BARCODES = os.path.join(TEST_DIR, 'barcodes.tsv')
 
 sys.path.insert(0, REPO_DIR)
+import cb_sniffer  # noqa: E402
 from cb_sniffer import (GenomicPosition, is_vcf, read_variants, left_align, right_align,  # noqa: E402
 						local_score, Haplotypes, RefWindow, complex_span, low_quals, mask_low_quality)
 
@@ -1614,3 +1615,77 @@ def test_snp_reads_match_pileup(tmp_path, seed):
 	assert all(results[k] for k in results if k[2] == 1)
 	# overlapping mates did change some calls, so that logic was tested
 	assert any(results[k] != results[k[:3] + (False,)] for k in results if k[3])
+
+
+# reference windows cut off inside a long repeat (review.md 2.3)
+
+class FakeFasta:
+	"""stands in for pysam.FastaFile, with one contig"""
+	def __init__(self, seq):
+		self.seq = seq
+
+	def fetch(self, chrm, start, end):
+		return self.seq[start:end]
+
+	def get_reference_length(self, chrm):
+		return len(self.seq)
+
+
+def test_ref_window_bases_outside_the_window():
+	"""bases before the window are left out, not read from its other end"""
+	ref = RefWindow(FakeFasta('T' * 50 + 'ACGTACGTAC' + 'G' * 50), '1', 52, 58, pad=2)
+	assert (ref.start, ref.end, ref.seq) == (50, 60, 'ACGTACGTAC')
+	assert ref.bases(52, 3) == 'GTA'
+	assert ref.bases(48, 4) == 'AC'      # half in
+	assert ref.bases(45, 3) == ''        # all before
+	assert ref.bases(45, 100) == ref.seq
+	assert ref.bases(58, 10) == 'AC'     # runs off the end
+	assert ref.bases(70, 3) == ''
+
+
+def warnings_for(monkeypatch, refseq, ref, alt, start):
+	"""
+	:return: the warnings given when reads are looked up at a variant on refseq
+	"""
+	class NoReads:
+		def fetch(self, *args):
+			return iter(())
+	found = []
+	monkeypatch.setattr(cb_sniffer, 'warn', found.append)
+	variant(ref, alt, start=start).count_barcodes(NoReads(), {}, fasta=FakeFasta(refseq))
+	return found
+
+
+FLANK_SEQ = 'ACGTTGCAGT' * 300  # 3000 bases with no long repeat
+
+
+@pytest.mark.parametrize('n,start,warns', [
+	(900, 3450, False),   # the window reaches both ends
+	(1500, 3010, True),   # the repeat runs off its right side only
+	(1500, 4490, True),   # left side only
+	(3000, 4500, True),   # both
+])
+@pytest.mark.parametrize('ref,alt', [('A', '-'), ('-', 'A'), ('A', 'AAA')])
+def test_repeat_longer_than_the_window_warns(monkeypatch, ref, alt, n, start, warns):
+	refseq = FLANK_SEQ + 'C' + 'A' * n + 'C' + FLANK_SEQ
+	found = warnings_for(monkeypatch, refseq, ref, alt, start)
+	assert len(found) == warns
+	if warns:
+		assert 'runs past the reference' in found[0] and str(start) in found[0]
+
+
+@pytest.mark.parametrize('n,warns', [(900, False), (1500, True)])
+def test_complex_variant_longer_than_the_window_warns(monkeypatch, n, warns):
+	"""T>GG at the last T of T...TG...G can be written far from its own position"""
+	refseq = FLANK_SEQ + 'T' * n + 'G' * n + FLANK_SEQ
+	found = warnings_for(monkeypatch, refseq, 'T', 'GG', len(FLANK_SEQ) + n)
+	assert len(found) == warns
+
+
+@pytest.mark.parametrize('refseq,start', [
+	('A' * 500 + FLANK_SEQ, 300),   # the repeat starts at the contig's first base
+	(FLANK_SEQ + 'A' * 500, 3200),  # or ends at its last
+	('A' * 600, 300),               # or is the whole contig
+])
+def test_repeat_at_the_end_of_a_contig_does_not_warn(monkeypatch, refseq, start):
+	assert warnings_for(monkeypatch, refseq, 'A', '-', start) == []
