@@ -28,7 +28,7 @@ BARCODES = os.path.join(TEST_DIR, 'barcodes.tsv')
 
 sys.path.insert(0, REPO_DIR)
 from cb_sniffer import (GenomicPosition, is_vcf, read_variants, left_align, right_align,  # noqa: E402
-						local_score, Haplotypes, RefWindow, complex_span)
+						local_score, Haplotypes, RefWindow, complex_span, low_quals, mask_low_quality)
 
 DEL, INS, SNV, SNV_MQ, NOCOV, MNP = 12904213, 13562395, 13625741, 15268954, 10000001, 10066353
 # start position of each site in variants_vcf.tsv -> the same site in variants.tsv
@@ -193,6 +193,23 @@ def test_consensus_umi_collapse():
 	assert cb_rows == {'cell1': ['0', '1', '1'], 'cell2': ['1', '0', '1']}
 
 
+@pytest.mark.parametrize('n_ref, n_alt, call', [
+	(3, 1, 'ref'),   # exactly 75% ref: called
+	(1, 3, 'alt'),   # exactly 75% alt: called
+	(2, 1, None),    # 67%: no consensus
+	(1, 2, None),
+	(1, 1, None),
+	(1, 0, 'ref'),   # unanimous, even with one read
+	(0, 5, 'alt'),
+])
+def test_consensus_threshold(n_ref, n_alt, call):
+	ub = {'ref': ['cell1:umi1'] * n_ref, 'alt': ['cell1:umi1'] * n_alt}
+	summary, cb_text, ub_text = call_consensus(ub)
+	depth, alt = summary[7:9]
+	assert (depth, alt) == {'ref': ('1', '0'), 'alt': ('1', '1'), None: ('0', '0')}[call]
+	assert ('cell1:umi1' in ub_text) == (call is not None)
+
+
 def test_consensus_no_reads():
 	summary, cb_text, ub_text = call_consensus({'ref': [], 'alt': []})
 	assert summary[7:10] == ['0', '0', '0.0']
@@ -296,15 +313,17 @@ def test_baseq_filter(tmp_path, default_run):
 	assert counts['30'] == (48, 42)
 
 
-def test_deletion_ignores_baseq(tmp_path, default_run):
-	# the indel branch has no base-quality filter
-	high = run(tmp_path, '-bq', '60')['counts_UB']
-	assert read_counts(high, DEL) == read_counts(default_run['counts_UB'], DEL) == (6, 9)
-
-
-def test_insertion_ignores_baseq(tmp_path, default_run):
-	high = run(tmp_path, '-bq', '60')['counts_UB']
-	assert read_counts(high, INS) == read_counts(default_run['counts_UB'], INS)
+def test_indel_baseq(tmp_path, default_run):
+	"""at indels, bases below -bq are masked as N for realignment"""
+	assert read_counts(default_run['counts_UB'], DEL) == (6, 9)
+	assert read_counts(default_run['counts_UB'], INS) == (14, 13)
+	bq30 = run(tmp_path, '-bq', '30', prefix='bq30')['counts_UB']
+	# 4 alt reads at the insertion have low-quality bases that decided their call
+	assert read_counts(bq30, DEL) == (6, 9)
+	assert read_counts(bq30, INS) == (14, 9)
+	# every base masked: no read can be called
+	bq60 = run(tmp_path, '-bq', '60', prefix='bq60')['counts_UB']
+	assert read_counts(bq60, DEL) == read_counts(bq60, INS) == (0, 0)
 
 
 def read_from_ref(refseq, cigar, start=80):
@@ -323,25 +342,28 @@ def read_from_ref(refseq, cigar, start=80):
 	return seq
 
 
-def run_synthetic(tmp_path, reads, variant_line, refseq='A' * 1000):
+def run_synthetic(tmp_path, reads, variant_line, refseq='A' * 1000, opts=()):
 	"""
 	Write reads to a BAM (each its own cell and UMI, all starting at 1-based
 	position 81 on contig 1), run cb_sniffer on one variant and return its
-	AllCounts row. reads: list of (cigar, sequence or None). A None sequence
-	follows refseq (all A by default), which is also passed as -r.
+	AllCounts row. reads: list of (cigar, sequence or None) or (cigar,
+	sequence or None, quality string). A None sequence follows refseq (all A
+	by default), which is also passed as -r. Qualities default to all F (37).
+	opts: extra command-line options
 	"""
 	import pysam
 	bam = str(tmp_path / 'synthetic.bam')
 	header = {'HD': {'VN': '1.6', 'SO': 'coordinate'}, 'SQ': [{'SN': '1', 'LN': 1000}]}
 	with pysam.AlignmentFile(bam, 'wb', header=header) as out:
-		for i, (cigar, seq) in enumerate(reads):
+		for i, (cigar, seq, *quals) in enumerate(reads):
 			a = pysam.AlignedSegment()
 			a.query_name, a.cigarstring = 'read{}'.format(i), cigar
 			if seq is None:
 				seq = read_from_ref(refseq, cigar)
 			a.query_sequence = seq
 			a.reference_id, a.reference_start, a.mapping_quality = 0, 80, 255
-			a.query_qualities = pysam.qualitystring_to_array('F' * len(a.query_sequence))
+			a.query_qualities = pysam.qualitystring_to_array(
+				quals[0] if quals else 'F' * len(a.query_sequence))
 			a.set_tags([('CB', 'CELL{}-1'.format(i)), ('UB', 'UMI{}'.format(i))])
 			out.write(a)
 	pysam.index(bam)
@@ -349,7 +371,7 @@ def run_synthetic(tmp_path, reads, variant_line, refseq='A' * 1000):
 	(tmp_path / 'v.tsv').write_text('chrm\tstart\tstop\tref\tvar\tgene\ttype\n' + variant_line + '\n')
 	(tmp_path / 'ref.fa').write_text('>1\n' + refseq + '\n')
 	pysam.faidx(str(tmp_path / 'ref.fa'))
-	subprocess.run([sys.executable, SCRIPT, '-r', 'ref.fa', bam, 'v.tsv', 'bc.tsv', 'out'],
+	subprocess.run([sys.executable, SCRIPT, '-r', 'ref.fa', *opts, bam, 'v.tsv', 'bc.tsv', 'out'],
 				   cwd=str(tmp_path), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 	return read_tsv(str(tmp_path / 'out_AllCounts.tsv'))[0]
 
@@ -563,6 +585,54 @@ def test_insertion_soft_clipped_at_any_offset(tmp_path, offset):
 	assert (row['UB_DEPTH'], row['UB_ALT'], row['CB_barcodes']) == ('2', '1', 'CELL0-1')
 
 
+def low_quality(n, at):
+	"""quality string of n bases, Q2 ('#') at the indexes in at, else Q37"""
+	return ''.join('#' if i in at else 'F' for i in range(n))
+
+
+@pytest.mark.parametrize('bq, expected', [('0', ('4', '3')), ('20', ('2', '1'))])
+def test_insertion_low_quality_inserted_bases(tmp_path, bq, expected):
+	"""inserted bases below -bq don't count as the insertion, whether the
+	read is called from its CIGAR or realigned from a soft clip"""
+	full = INS6_ALT[80:126]  # 20 ref bases, the insertion, 20 ref bases
+	row = run_synthetic(tmp_path, [
+		('20M6I20M', full),                                     # alt
+		('20M6I20M', full, low_quality(46, range(20, 26))),    # alt, low-quality insertion
+		('20M26S', full, low_quality(46, range(20, 26))),      # alt in a clip, low quality
+		('46M', INS6_REF[80:126]),                              # ref
+	], INS6_LINE, INS6_REF, opts=('-bq', bq))
+	assert (row['UB_DEPTH'], row['UB_ALT']) == expected
+
+
+def test_insertion_low_quality_flank_still_called(tmp_path):
+	"""a low-quality base near the insertion sends the read to realignment
+	(even when it matches), and one far from it is ignored; both reads are
+	still called from the bases that remain"""
+	full = INS6_ALT[80:126]
+	ref = INS6_REF[80:126]
+	mismatch = ref[:3] + ('A' if ref[3] != 'A' else 'C') + ref[4:]
+	row = run_synthetic(tmp_path, [
+		('20M6I20M', full, low_quality(46, {18})),   # alt, Q2 base 2 before the insertion
+		('46M', ref, low_quality(46, {21})),         # ref, Q2 base right after the site
+		('46M', mismatch, low_quality(46, {3})),     # ref, Q2 mismatch far from the site
+	], INS6_LINE, INS6_REF, opts=('-bq', '20'))
+	assert (row['UB_DEPTH'], row['UB_ALT'], row['CB_barcodes']) == ('3', '1', 'CELL0-1')
+
+
+def test_low_quals_and_masking():
+	pysam = pytest.importorskip('pysam')
+	a = pysam.AlignedSegment()
+	a.query_sequence = 'ACGT'
+	a.query_qualities = [30, 2, 30, 30]
+	assert low_quals(a, 0) is None    # no cutoff
+	assert low_quals(a, 2) is None    # no base below it
+	quals = low_quals(a, 20)
+	assert list(quals) == [30, 2, 30, 30]
+	assert mask_low_quality('ACGT', quals, 20) == 'ANGT'
+	a.query_qualities = None                     # stored as '*'
+	assert low_quals(a, 20) is None
+
+
 def test_insertion_soft_clipped_on_left(tmp_path):
 	"""the inserted bases are in a clip before the aligned part of the read"""
 	ref = random_ref(2, {79: 'C', 80: 'G'})
@@ -673,7 +743,58 @@ def test_reference_missing_chromosome_dies(tmp_path):
 	cmd = [sys.executable, SCRIPT, '-r', 'ref.fa', BAM, VARIANTS, BARCODES, 'out']
 	result = subprocess.run(cmd, cwd=str(tmp_path), capture_output=True, text=True)
 	assert result.returncode == 1
-	assert 'no sequence for chromosome(s) 1' in result.stderr
+	assert 'ref.fa: no chromosome(s) 1' in result.stderr
+	assert 'naming conventions' not in result.stderr
+
+
+def run_on_chroms(tmp_path, chroms, bam=BAM):
+	"""
+	run with one SNV at position 2 on each chromosome in chroms, and a
+	reference that has all of them
+	"""
+	(tmp_path / 'ref.fa').write_text(''.join('>{}\nACGTACGT\n'.format(c) for c in chroms))
+	(tmp_path / 'v.tsv').write_text(''.join('{}\t2\t2\tC\tT\tg\tsnp\n'.format(c) for c in chroms))
+	cmd = [sys.executable, SCRIPT, '-r', 'ref.fa', bam, 'v.tsv', BARCODES, 'out']
+	return subprocess.run(cmd, cwd=str(tmp_path), capture_output=True, text=True)
+
+
+def test_bam_missing_chromosome_dies(tmp_path):
+	"""a chromosome in the reference but not the BAM stops the run before any
+	output, rather than partway through it"""
+	result = run_on_chroms(tmp_path, ['1', 'contigZ', 'contigY'])
+	assert result.returncode == 1
+	assert result.stderr.strip() == 'ERROR: {}: no chromosome(s) contigY, contigZ'.format(BAM)
+	assert not list(tmp_path.glob('out_*.tsv'))
+
+
+@pytest.mark.parametrize('chroms, hint', [
+	(['chr1'], 'chr1 vs 1'),
+	(['chrX', 'chrM', 'contigZ'], 'chrM vs MT, chrX vs X'),
+])
+def test_bam_missing_chromosome_naming_hint(tmp_path, chroms, hint):
+	"""the error suggests the BAM names chromosomes differently, when it does"""
+	result = run_on_chroms(tmp_path, chroms)
+	assert result.returncode == 1
+	assert ('Are the naming conventions different between the variants and '
+			'test.bam ({})?'.format(hint)) in result.stderr
+	assert not list(tmp_path.glob('out_*.tsv'))
+
+
+def test_reference_missing_chromosome_naming_hint(tmp_path):
+	(tmp_path / 'ref.fa').write_text('>chr1\nACGT\n')
+	cmd = [sys.executable, SCRIPT, '-r', 'ref.fa', BAM, VARIANTS, BARCODES, 'out']
+	result = subprocess.run(cmd, cwd=str(tmp_path), capture_output=True, text=True)
+	assert result.returncode == 1
+	assert 'ref.fa: no chromosome(s) 1. Are the naming conventions different' in result.stderr
+	assert '(1 vs chr1)' in result.stderr
+
+
+@pytest.mark.parametrize('name, alias', [
+	('chr1', '1'), ('1', 'chr1'), ('chrX', 'X'), ('X', 'chrX'), ('chrM', 'MT'), ('MT', 'chrM'),
+])
+def test_chrom_alias(name, alias):
+	from cb_sniffer import chrom_alias
+	assert chrom_alias(name) == alias
 
 
 def test_deletion_reference_mismatch_warns(tmp_path):
@@ -701,14 +822,6 @@ def test_reference_required(tmp_path):
 	assert not list(tmp_path.glob('out_*.tsv'))
 
 
-@pytest.mark.parametrize('name,alias', [
-	('chr1', '1'), ('1', 'chr1'), ('chrX', 'X'), ('X', 'chrX'), ('chrM', 'MT'), ('MT', 'chrM'),
-])
-def test_chrom_alias(name, alias):
-	from cb_sniffer import chrom_alias
-	assert chrom_alias(name) == alias
-
-
 def run_with_first_chrom(tmp_path, chrom):
 	"""run with the first variant moved to another chromosome name"""
 	lines = open(VARIANTS).read().splitlines()
@@ -723,15 +836,15 @@ def test_chr_prefix_mismatch_error(tmp_path):
 	"""variant file says chr1, the reference says 1: the error suggests the naming mismatch"""
 	result = run_with_first_chrom(tmp_path, 'chr1')
 	assert result.returncode != 0
-	assert ('no sequence for chromosome(s) chr1 - Are the naming conventions different '
-			'between the variants and the reference (chr1 vs 1)?') in result.stderr
+	assert ('no chromosome(s) chr1. Are the naming conventions different '
+			'between the variants and {} (chr1 vs 1)?'.format(os.path.basename(REFERENCE))) in result.stderr
 
 
 def test_unknown_contig_error_unchanged(tmp_path):
 	"""no hint when the reference doesn't have the contig under the other name either"""
 	result = run_with_first_chrom(tmp_path, 'contigZ')
 	assert result.returncode != 0
-	assert 'no sequence for chromosome(s) contigZ' in result.stderr
+	assert 'no chromosome(s) contigZ' in result.stderr
 	assert 'naming conventions' not in result.stderr
 
 
@@ -1342,8 +1455,9 @@ REAL_ATAC_EXPECTED = {
 	# HLA-C has 46 alt fragments with MAPQ < 30
 	('-mq', '30'): {A_GAPDH: (240, 121), A_ACTB: (132, 68), A_HLAC: (274, 130),
 					A_DEL: (447, 182), A_INS: (10, 10)},
+	# at the indels, -bq masks low-quality bases for realignment
 	('-bq', '30'): {A_GAPDH: (228, 119), A_ACTB: (126, 62), A_HLAC: (298, 156),
-					A_DEL: (447, 182), A_INS: (10, 10)},
+					A_DEL: (443, 181), A_INS: (8, 8)},
 }
 
 

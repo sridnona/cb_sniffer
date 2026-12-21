@@ -1,6 +1,7 @@
 from collections import Counter, defaultdict
 import gzip
 import itertools
+import os
 import pysam
 from Bio.Align import PairwiseAligner
 import logging as logger
@@ -145,7 +146,9 @@ class GenomicPosition:
 		:param pile: open pysam.AlignmentFile
 		:param bar: good barcodes dict
 		:param mapq: mapping quality
-		:param baseq: base quality (snp/mnp only)
+		:param baseq: base quality: snp/mnp reads with a variant base below it
+		 are skipped; at indels and complex variants, bases below it are
+		 ignored (see indel_reads())
 		:param fasta: pysam.FastaFile, used to left-align indels and realign reads at them
 		:param atac: scATAC mode: there are no UMIs, so each fragment (read
 		 name) stands in for a UMI, and secondary and duplicate reads are
@@ -174,7 +177,7 @@ class GenomicPosition:
 
 		if self.kind in ('ins', 'del', 'complex'):
 			ref = RefWindow(fasta, self.chrm, self.pos - 1, self.pos + len(self.var_ref))
-			reads = self.indel_reads(pile, ref, keep)
+			reads = self.indel_reads(pile, ref, keep, int(baseq))
 		else:
 			# in atac mode keep both mates where they overlap; they're one
 			# fragment, and consensus_calling() drops it if they disagree
@@ -250,10 +253,13 @@ class GenomicPosition:
 			return self.pos - 1, self.var_ref, len(self.var_ref)
 		return self.pos, self.var_alt, 0
 
-	def indel_reads(self, pile, ref, keep):
+	def indel_reads(self, pile, ref, keep, baseq=0):
 		"""
 		:param ref: RefWindow around the variant
 		:param keep: function, False for reads to skip before checking their allele
+		:param baseq: bases below this quality are ignored: a read with one in
+		 the region the CIGAR is checked over is realigned, and they are
+		 masked as N (which scores 0 against any base) when it is
 		:return: generator of (alignment, 'ref' or 'alt') for an insertion,
 		 deletion or complex variant
 
@@ -289,11 +295,11 @@ class GenomicPosition:
 		for aln in pile.fetch(self.chrm, max(0, lo - reach), hi + reach + 1):
 			if not keep(aln):
 				continue
-			allele = indel_allele(aln, lo, hi, variant, ref)
+			allele = indel_allele(aln, lo, hi, variant, ref, baseq)
 			if self.kind == 'complex' and allele != 'ref':
 				allele = REALIGN  # the CIGAR can only be trusted for ref reads
 			if allele is REALIGN:
-				allele = haps.allele(aln)
+				allele = haps.allele(aln, baseq)
 			if allele in ('ref', 'alt'):  # 'other' is a third allele: neither
 				yield aln, allele
 
@@ -326,22 +332,14 @@ class GenomicPosition:
 			unalt = alt_reads[utags]
 			utotl = unref + unalt
 			if unref and unalt:
-				if unref / utotl < float(0.75):
-					if unalt / utotl < float(0.75):
-						continue
-					else:
-						un1alt = 1
-						un1ref = 0
-						u1totl = un1ref + un1alt
+				# reads disagree: call the UMI only if enough of them agree
+				frac_alt = unalt / utotl
+				if frac_alt >= UMI_CONSENSUS:
+					un1ref, un1alt = 0, 1
+				elif frac_alt <= 1 - UMI_CONSENSUS:
+					un1ref, un1alt = 1, 0
 				else:
-					if unalt / utotl < float(0.75):
-						un1alt = 0
-						un1ref = 1
-						u1totl = un1ref + un1alt
-					else:
-						un1alt = 1  # this is sanity check in the final file
-						un1ref = 1  # if both are one then the code block failed
-						u1totl = un1ref + un1alt
+					continue  # no consensus: the UMI is left out
 			else:
 				# uniq the ref UB barcode for vaf
 				# if an UB is not seen in both ref and alt bin
@@ -351,7 +349,6 @@ class GenomicPosition:
 				# (the UB file still gets the actual read counts, unref/unalt)
 				un1ref = int(unref > 0)
 				un1alt = int(unalt > 0)
-				u1totl = un1ref + un1alt
 
 			if un1alt:  # append only alt barcodes that have 1
 				UBuniq_barcodes_raw.append(utags)
@@ -566,13 +563,15 @@ MIN_MARGIN = 3
 REALIGN = object()
 
 
-def indel_allele(aln, lo, hi, variant, ref):
+def indel_allele(aln, lo, hi, variant, ref, baseq=0):
 	"""
 	call a read from its CIGAR, if the CIGAR can be trusted
 	:param aln: pysam.AlignedSegment
 	:param lo, hi: 0-based reference bases flanking the repeat the indel is in
 	:param variant: left-aligned (p, seq, ref_len) of the variant
 	:param ref: RefWindow
+	:param baseq: a base below this quality in the flanked region (aligned
+	 or inserted) is treated like a mismatch: the read is realigned
 	:return: if the read is aligned with no clip, splice or mismatch across
 	 [lo, hi], reaching FLANK bases further on any side where the alignment
 	 stops at a clip or splice: 'ref' if it has no indel there, 'alt' if its
@@ -582,6 +581,7 @@ def indel_allele(aln, lo, hi, variant, ref):
 	query = aln.query_sequence
 	if query is None:
 		return None
+	quals = low_quals(aln, baseq)
 	# the repeat plus FLANK bases either side: the region checked for
 	# mismatches and indels, and that a run ending at a clip must reach
 	flank_lo, flank_hi = lo - FLANK, hi + FLANK
@@ -595,7 +595,9 @@ def indel_allele(aln, lo, hi, variant, ref):
 	run_start = None  # start of the run in progress, None between runs
 	run_clip_before = False  # does the run in progress start at a clip?
 	after_clip = False  # has a clip or splice been seen yet?
-	mismatch = False  # does an aligned base in the flanked region differ from ref?
+	# does an aligned base in the flanked region differ from ref, or any
+	# base there (aligned or inserted) fall below baseq?
+	untrusted = False
 	# indels in the flanked region, as (ref_pos, bases, ref_len): ref_pos is
 	# the first deleted base, or the base after the inserted ones; ref_len is
 	# the number of deleted bases, 0 for an insertion
@@ -607,10 +609,13 @@ def indel_allele(aln, lo, hi, variant, ref):
 		if op in ALIGNED_OPS:
 			# compare each aligned base inside the flanked region to the reference
 			for pos in range(max(ref_pos, flank_lo), min(ref_pos + length, flank_hi + 1)):
-				if query[query_pos + pos - ref_pos] != ref.base(pos):
-					mismatch = True
+				i = query_pos + pos - ref_pos
+				if query[i] != ref.base(pos) or (quals and quals[i] < baseq):
+					untrusted = True
 		elif op == CINS:
 			if flank_lo < ref_pos <= flank_hi:
+				if quals and min(quals[query_pos:query_pos + length]) < baseq:
+					untrusted = True
 				indels.append((ref_pos, query[query_pos:query_pos + length], 0))
 		elif op == CDEL:
 			if ref_pos <= flank_hi and ref_pos + length > flank_lo:
@@ -631,7 +636,7 @@ def indel_allele(aln, lo, hi, variant, ref):
 	covered = any(start <= (flank_lo if clip_before else lo) and
 				  end > (flank_hi if clip_after else hi)
 				  for start, end, clip_before, clip_after in runs)
-	if not covered or mismatch or len(indels) > 1:
+	if not covered or untrusted or len(indels) > 1:
 		return REALIGN
 	if not indels:
 		return 'ref'
@@ -654,6 +659,24 @@ def indel_allele(aln, lo, hi, variant, ref):
 ALIGNER = PairwiseAligner(mode='local', match_score=MATCH, mismatch_score=MISMATCH,
 						  open_gap_score=-(GAP_OPEN + GAP_EXTEND), extend_gap_score=-GAP_EXTEND)
 ALIGNER.wildcard = 'N'
+
+
+def low_quals(aln, baseq):
+	"""
+	:return: the read's base qualities, if baseq is set and the read has any
+	 base below it; otherwise None (also if it stores no qualities, '*')
+	"""
+	if baseq <= 0:
+		return None
+	quals = aln.query_qualities  # read once: pysam copies the array on each access
+	if quals is None or min(quals) >= baseq:
+		return None
+	return quals
+
+
+def mask_low_quality(seq, quals, baseq):
+	""":return: seq with each base below baseq quality replaced by N"""
+	return ''.join('N' if q < baseq else b for b, q in zip(seq, quals))
 
 
 def local_score(q, t):
@@ -704,10 +727,12 @@ class Haplotypes:
 			return ref_pos - self.start - self.ref_len + len(self.ins)
 		return self.pos - self.start  # a deleted base: where it would have been
 
-	def allele(self, aln):
+	def allele(self, aln, baseq=0):
 		"""
 		realign the part of a read near the indel to both haplotypes
 		:param aln: pysam.AlignedSegment
+		:param baseq: bases below this quality are masked as N, so they count
+		 for neither haplotype (and fail the check for the bases a read must carry)
 		:return: 'ref' or 'alt' if it scores at least MIN_MARGIN better against
 		 that haplotype, and matches it across the repeat (see below). 'other'
 		 if it scores better against one but doesn't match it there: a third
@@ -750,7 +775,11 @@ class Haplotypes:
 				if self.lo - self.trim <= ref_pos <= self.hi + self.trim]
 		if not kept:
 			return None  # deletes the whole stretch
-		read_part = query[kept[0][0]:kept[-1][0] + 1]
+		part_start, part_end = kept[0][0], kept[-1][0] + 1
+		read_part = query[part_start:part_end]
+		quals = low_quals(aln, baseq)
+		if quals:
+			read_part = mask_low_quality(read_part, quals[part_start:part_end], baseq)
 		# the reference window to align it to: the bases it covers (and always
 		# the whole repeat) plus band bases of slack each side, as reference
 		# positions [win_start, win_end]
@@ -1140,6 +1169,10 @@ def _full_qual(aln, i):
 	return 255 if quals is None else quals[i]
 
 
+# fraction of a UMI's (or atac fragment's) ref and alt reads that must agree
+# to call it, when its reads disagree
+UMI_CONSENSUS = 0.75
+
 # reads skipped in every mode: secondary (another, lower-scoring placement of a
 # read, i.e. a multi-mapper) and QC fail
 SKIP_FLAGS = 0x100 | 0x200
@@ -1178,10 +1211,7 @@ def has_umis(bam, variants, bar, sample=1000):
 	 no reads with a good CB barcode were found
 	"""
 	seen = 0
-	refs = set(bam.references)
 	for x in variants:
-		if x.chrm not in refs:
-			continue  # reported when the variant is counted
 		for aln in bam.fetch(x.chrm, max(0, x.pos - 1), x.pos + 1):
 			if not aln.has_tag('CB') or aln.get_tag('CB') not in bar:
 				continue
@@ -1225,6 +1255,28 @@ def chrom_alias(name):
 	if name == 'MT':
 		return 'chrM'
 	return name[3:] if name.startswith('chr') else 'chr' + name
+
+
+def missing_chroms(variants, references, path):
+	"""
+	:param variants: list of GenomicPosition
+	:param references: chromosome names in a BAM/CRAM header or FASTA index
+	:param path: the BAM/CRAM or FASTA, for the message
+	:return: a message naming the variants' chromosomes that aren't in
+	 references, with a hint if they're there under the other naming convention
+	 (chr1 vs 1), or None if they're all there
+	"""
+	references = set(references)
+	missing = sorted({x.chrm for x in variants} - references)
+	if not missing:
+		return None
+	msg = "{}: no chromosome(s) {}".format(path, ', '.join(missing))
+	renamed = ['{} vs {}'.format(c, chrom_alias(c)) for c in missing
+			   if chrom_alias(c) in references]
+	if renamed:
+		msg += (". Are the naming conventions different between the variants "
+				"and {} ({})?".format(os.path.basename(path), ', '.join(renamed)))
+	return msg
 
 
 def is_cram(path):
@@ -1323,7 +1375,9 @@ if __name__ == '__main__':
 	parser.add_argument('-mq', "--mapq", type=int, default=0,
 						help='Skip read with mapq smaller than default : 0')
 	parser.add_argument('-bq', "--baseq", type=int, default=1,
-						help='Skip bases with base quality less than default : 1')
+						help='minimum base quality. SNVs and multi-base substitutions: '
+							 'skip reads with a variant base below it. Indels and complex '
+							 'variants: ignore bases below it when calling the read. Default: 1')
 	parser.add_argument('-r', '--reference', required=True,
 						help='reference FASTA the reads were aligned to (indexed, may be '
 							 'bgzipped). Used to check variant ref alleles, to find indels '
@@ -1352,14 +1406,9 @@ if __name__ == '__main__':
 	variant_list = list(read_variants(variants, args.pass_only))
 	logger.info("Number of variants:\t{}".format(len(variant_list)))
 	fasta = pysam.FastaFile(args.reference)
-	missing = sorted({x.chrm for x in variant_list} - set(fasta.references))
+	missing = missing_chroms(variant_list, fasta.references, args.reference)
 	if missing:
-		msg = "{}: no sequence for chromosome(s) {}".format(args.reference, ', '.join(missing))
-		renamed = ['{} vs {}'.format(c, chrom_alias(c)) for c in missing if chrom_alias(c) in fasta.references]
-		if renamed:
-			msg += (" - Are the naming conventions different between the variants and the "
-					"reference ({})?".format(', '.join(renamed)))
-		die(msg)
+		die(missing)
 	for x in variant_list:
 		check_ref_allele(x, fasta)
 
@@ -1367,6 +1416,10 @@ if __name__ == '__main__':
 	logger.info("Number of good barcodes:\t{}".format(len(bars)))
 	bam = pysam.AlignmentFile(bam_file, 'rc' if cram else 'rb',  # opened once for all variants
 							  reference_filename=args.reference if cram else None)
+	# checked up front, so a bad chromosome can't stop the run partway through
+	missing = missing_chroms(variant_list, bam.references, bam_file)
+	if missing:
+		die(missing)
 	umis = has_umis(bam, variant_list, bars)
 	if umis is False and not args.atac:
 		die("{}: none of the reads with a listed CB barcode have a UB (UMI) tag. "
@@ -1399,14 +1452,7 @@ if __name__ == '__main__':
 				warn("skipping variant with the same ref and alt: "
 					 "{}\t{}\t{}\t{}".format(x.chrm, x.start, x.ref, x.alt))
 				continue
-			try:
-				barcode_counts = x.count_barcodes(bam, bars, mq, bq, fasta, args.atac)
-			except ValueError as e:
-				alias = chrom_alias(x.chrm)
-				if 'invalid contig' not in str(e) or alias not in bam.references:
-					raise
-				raise ValueError("invalid contig {0}  - Are the naming conventions different between "
-								 "the variants and the bam ({0} vs {1})?".format(x.chrm, alias)) from None
+			barcode_counts = x.count_barcodes(bam, bars, mq, bq, fasta, args.atac)
 			# print(check_classify[0])
 			counters = x.consensus_calling(barcode_counts[0], barcode_counts[1], var, UB, CB)
 
