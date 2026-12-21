@@ -2,6 +2,7 @@ from collections import Counter, defaultdict
 import gzip
 import itertools
 import os
+import re
 import pysam
 from Bio.Align import PairwiseAligner
 import logging as logger
@@ -140,7 +141,8 @@ class GenomicPosition:
 					barc[lines] = 1
 		return barc
 
-	def count_barcodes(self, pile, bar, mapq=0, baseq=0, fasta=None, atac=False):
+	def count_barcodes(self, pile, bar, mapq=0, baseq=0, fasta=None, atac=False,
+					   cell_tag='CB', umi_tag='UB'):
 		"""
 
 		:param pile: open pysam.AlignmentFile
@@ -153,6 +155,7 @@ class GenomicPosition:
 		:param atac: scATAC mode: there are no UMIs, so each fragment (read
 		 name) stands in for a UMI, and secondary and duplicate reads are
 		 skipped as well as QC-fail ones (which are skipped in either mode)
+		:param cell_tag, umi_tag: BAM tags holding the cell barcode and the UMI
 		:return: two dicts 1) CB:UB barcodes of all counted reads, by read name
 		2) dict with ref and alt CB:UB barcodes (CB:read name in atac mode)
 		"""
@@ -169,11 +172,9 @@ class GenomicPosition:
 				return False
 			if aln.flag & (ATAC_SKIP_FLAGS if atac else SKIP_FLAGS):
 				return False
-			try:
-				# only look at known good barcodes
-				return aln.get_tag('CB') in bar and (atac or aln.has_tag('UB'))
-			except KeyError:  # no CB tag
-				return False
+			# only look at known good barcodes
+			return (tag_value(aln, cell_tag) in bar and
+					(atac or tag_value(aln, umi_tag) is not None))
 
 		if self.kind in ('ins', 'del', 'complex'):
 			ref = RefWindow(fasta, self.chrm, self.pos - 1, self.pos + len(self.var_ref))
@@ -183,7 +184,8 @@ class GenomicPosition:
 			# fragment, and consensus_calling() drops it if they disagree
 			reads = self.snp_reads(pile, baseq, keep, ignore_overlaps=not atac)
 		for aln, allele in read_once(reads):
-			ustring = aln.get_tag('CB') + ':' + (aln.query_name if atac else aln.get_tag('UB'))
+			ustring = tag_value(aln, cell_tag) + ':' + (
+				aln.query_name if atac else tag_value(aln, umi_tag))
 			barUcodes[aln.query_name].append(ustring)
 			bar_count[allele].append(ustring)
 		return barUcodes, bar_count
@@ -1200,22 +1202,46 @@ def read_once(calls):
 	return [(aln, allele) for _, aln, allele in best.values()]
 
 
-def has_umis(bam, variants, bar, sample=1000):
+def tag_value(aln, tag):
 	"""
-	look at reads around the variants for UB (UMI) tags
+	:param aln: pysam.AlignedSegment
+	:param tag: name of a cell barcode or UMI tag
+	:return: its value as a string, since some pipelines number their cells
+	 (BD Rhapsody), or None if the read doesn't have one. STARsolo writes '-'
+	 for a barcode or UMI it couldn't assign
+	"""
+	try:
+		value = str(aln.get_tag(tag))
+	except KeyError:
+		return None
+	return None if value in ('', '-') else value
+
+
+def tag_name(name):
+	"""argparse type: check that name can be a BAM tag"""
+	if not re.fullmatch('[A-Za-z][A-Za-z0-9]', name):
+		raise argparse.ArgumentTypeError(
+			"{!r} isn't a BAM tag (two characters, such as CB)".format(name))
+	return name
+
+
+def has_umis(bam, variants, bar, sample=1000, cell_tag='CB', umi_tag='UB'):
+	"""
+	look at reads around the variants for UMI tags
 	:param bam: open pysam.AlignmentFile
 	:param variants: list of GenomicPosition
 	:param bar: good barcodes dict
-	:param sample: stop after this many reads with a good CB barcode
-	:return: True if any of them has a UB tag, False if none do, None if
-	 no reads with a good CB barcode were found
+	:param sample: stop after this many reads with a good cell barcode
+	:param cell_tag, umi_tag: BAM tags holding the cell barcode and the UMI
+	:return: True if any of them has a UMI, False if none do, None if
+	 no reads with a good cell barcode were found
 	"""
 	seen = 0
 	for x in variants:
 		for aln in bam.fetch(x.chrm, max(0, x.pos - 1), x.pos + 1):
-			if not aln.has_tag('CB') or aln.get_tag('CB') not in bar:
+			if tag_value(aln, cell_tag) not in bar:
 				continue
-			if aln.has_tag('UB'):
+			if tag_value(aln, umi_tag) is not None:
 				return True
 			seen += 1
 			if seen >= sample:
@@ -1385,8 +1411,13 @@ if __name__ == '__main__':
 							 'soft-clipped reads at indels, and to decode CRAM input')
 	parser.add_argument("--pass-only", action='store_true',
 						help='VCF input: skip records whose FILTER is not PASS or .')
+	parser.add_argument("--cell-tag", type=tag_name, default='CB', metavar='TAG',
+						help='BAM tag holding the cell barcode. Default: CB')
+	parser.add_argument("--umi-tag", type=tag_name, default='UB', metavar='TAG',
+						help='BAM tag holding the UMI. Default: UB. The README lists the '
+							 'tags that common single-cell technologies use')
 	parser.add_argument("--atac", action='store_true',
-						help='scATAC BAM (no UB/UMI tags): count each fragment (read pair) '
+						help='scATAC BAM (no UMI tags): count each fragment (read pair) '
 							 'once in place of a UMI, and skip duplicate, secondary '
 							 'and QC-fail reads')
 
@@ -1420,13 +1451,20 @@ if __name__ == '__main__':
 	missing = missing_chroms(variant_list, bam.references, bam_file)
 	if missing:
 		die(missing)
-	umis = has_umis(bam, variant_list, bars)
+	umis = has_umis(bam, variant_list, bars, cell_tag=args.cell_tag, umi_tag=args.umi_tag)
+	if umis is None:
+		warn("{}: no reads at the variants have a listed barcode in their {} tag. If there "
+			 "should be some, check that the barcodes are written the same way in the BAM "
+			 "and the barcodes file (including any -1 suffix), and that --cell-tag is right"
+			 .format(bam_file, args.cell_tag))
 	if umis is False and not args.atac:
-		die("{}: none of the reads with a listed CB barcode have a UB (UMI) tag. "
-			"scATAC BAMs have no UMIs: rerun with --atac".format(bam_file))
+		die("{}: none of the reads with a listed cell barcode ({} tag) have a UMI ({} tag). "
+			"If the UMI is in another tag, give it with --umi-tag. "
+			"scATAC BAMs have no UMIs: rerun with --atac"
+			.format(bam_file, args.cell_tag, args.umi_tag))
 	if umis and args.atac:
-		warn("{}: --atac given, but reads have UB (UMI) tags; is this a scRNA BAM? "
-			 "Counting fragments, not UMIs".format(bam_file))
+		warn("{}: --atac given, but reads have UMIs ({} tag); is this a scRNA BAM? "
+			 "Counting fragments, not UMIs".format(bam_file, args.umi_tag))
 	with bam, open(outfile + '_AllCounts.tsv', 'w+') as var, \
 			open(outfile + '_counts_CB.tsv', 'w+') as CB, \
 			open(outfile + '_counts_UB.tsv', 'w+') as UB:
@@ -1452,7 +1490,8 @@ if __name__ == '__main__':
 				warn("skipping variant with the same ref and alt: "
 					 "{}\t{}\t{}\t{}".format(x.chrm, x.start, x.ref, x.alt))
 				continue
-			barcode_counts = x.count_barcodes(bam, bars, mq, bq, fasta, args.atac)
+			barcode_counts = x.count_barcodes(bam, bars, mq, bq, fasta, args.atac,
+											  args.cell_tag, args.umi_tag)
 			# print(check_classify[0])
 			counters = x.consensus_calling(barcode_counts[0], barcode_counts[1], var, UB, CB)
 
