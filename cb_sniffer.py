@@ -92,6 +92,33 @@ class GenomicPosition:
 			kind = 'none'  # ref == alt
 		self.kind, self.pos, self.var_ref, self.var_alt = kind, pos, ref, alt
 
+	def check_tsv(self):
+		"""
+		check a tsv row's alleles and 1-based inclusive coordinates. Not used for
+		VCF records, whose end comes from pysam
+		:raises ValueError: if an allele isn't '-' or bases, start is below 1, or
+		 end doesn't match start and ref
+		"""
+		for name, allele in (('ref', self.ref), ('var', self.alt)):
+			if allele != '-' and (not allele or set(allele.upper()) - set('ACGTN')):
+				raise ValueError("invalid {} allele {!r}: expected - or a string of A, C, G, T or N".format(
+					name, allele))
+		if self.start < 1:
+			raise ValueError("start must be at least 1 (coordinates are 1-based), found {}".format(self.start))
+		if self.ref == '-':
+			# start is the base before the insertion; a MAF gives the base after it as end
+			if self.end not in (self.start, self.start + 1):
+				raise ValueError("expected stop {} or {} for an insertion after base {}, found {}".format(
+					self.start, self.start + 1, self.start, self.end))
+			return
+		expected = self.start + len(self.ref) - 1
+		if self.end != expected:
+			hint = ''
+			if self.end == expected + 1:
+				hint = ". The row looks 0-based (BED-like); start must be 1-based"
+			raise ValueError("expected stop {} for start {} and a {}-base ref, found {}{}".format(
+				expected, self.start, len(self.ref), self.end, hint))
+
 	def classify(self):
 		"""
 		:return: 'snp', 'mnp', 'ins', 'del', 'complex' or 'none'
@@ -1340,6 +1367,7 @@ def read_variants(path, pass_only=False):
 			for line_num, lines in enumerate(regions, start=start):
 				try:
 					x = GenomicPosition(lines)
+					x.check_tsv()
 				except ValueError as e:
 					die("{}: line {}: {}: {!r}".format(path, line_num, e, lines.rstrip('\r\n')))
 				yield x

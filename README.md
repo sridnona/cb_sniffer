@@ -78,17 +78,25 @@ chrm	start	stop	ref	var	gene_name	trv_type
 
 The header line is optional. The first line is treated as a header if it starts with `#` or its `start` column isn't an integer; otherwise it's read as a variant.
 
-Accepted `ref`/`var` notations (`start` is 1-based; `stop` isn't used):
+Accepted `ref`/`var` notations (`start` and `stop` are 1-based and inclusive):
 
-| Event | Example ref / var | `start` |
-|-------|-------------------|---------|
-| SNV | `G` / `A` | the base |
-| Multi-base substitution | `ATC` / `GGC` | first base |
-| Deletion, dash style | `CT` / `-` | first deleted base |
-| Insertion, dash style | `-` / `AC` | base before the insertion |
-| Deletion, VCF style | `ACT` / `A` | anchor base (VCF POS) |
-| Insertion, VCF style | `A` / `AAC` | anchor base (VCF POS) |
-| Complex (unequal-length substitution) | `ACCT` / `GCGGGAAA` | first base |
+| Event | Example ref / var | `start` | `stop` |
+|-------|-------------------|---------|--------|
+| SNV | `G` / `A` | the base | same as `start` |
+| Multi-base substitution | `ATC` / `GGC` | first base | last base |
+| Deletion, dash style | `CT` / `-` | first deleted base | last deleted base |
+| Insertion, dash style | `-` / `AC` | base before the insertion | same as `start`, or `start` + 1 (MAF) |
+| Deletion, VCF style | `ACT` / `A` | anchor base (VCF POS) | last base of `ref` |
+| Insertion, VCF style | `A` / `AAC` | anchor base (VCF POS) | same as `start` |
+| Complex (unequal-length substitution) | `ACCT` / `GCGGGAAA` | first base | last base of `ref` |
+
+The run stops with an error naming the line if:
+- An allele isn't `-` or a string of `A`, `C`, `G`, `T` or `N` (any case). This includes `<DEL>` and `*`, which are only skipped in a VCF.
+- `start` is below 1, or `stop` doesn't match the table: with ref bases it must be `start` + ref length - 1. 0-based (BED-like) rows fail this check.
+
+Two kinds of 0-based rows can't be caught this way, so convert to 1-based coordinates first:
+- A dash-style insertion with `start` one too low (`start` = p-1, `stop` = p) is also a valid MAF row, for an insertion one base earlier. It is accepted without a warning.
+- A row with both `start` and `stop` one too low is only caught by the ref allele check (see [Reference](#reference--r-required)), which warns but still counts the variant. It says nothing for a dash-style insertion, or if the shifted bases happen to match `ref`.
 
 Shared padding bases are trimmed, so `TG` / `CG` is counted as the SNV `T` / `C`, and `ACCT` / `ACGGGAAT` as the complex variant `C` / `GGGAA` at the third base. A variant whose ref and alt are the same is skipped with a warning.
 For multi-base substitutions, only reads covering every base without a gap are counted, and every base must pass `-bq`: a single base below it drops the read.
