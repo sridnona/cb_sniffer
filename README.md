@@ -1,4 +1,4 @@
-cb_sniffer 
+	cb_sniffer 
 =============
 
 Mutation barcode caller,  calls mutant and ref barcodes from 10x single cell data   
@@ -53,7 +53,7 @@ Each read is counted at most once per variant. Where a read is split into severa
 The default is to assume the input bam is from scRNA and has CB and UB tags. If none of the reads with a listed barcode have a UMI, the run stops and suggests `--umi-tag` or `--atac`.
 
 #### Cell barcode and UMI tags (`--cell-tag`, `--umi-tag`)
-The defaults are `CB` and `UB`, the corrected barcode and UMI in Cell Ranger BAMs. For other technologies:
+The defaults are `CB` and `UB`, the corrected barcode and UMI in Cell Ranger BAMs. A partial list of tags used in other technologies:
 
 | Technology or pipeline | Cell tag | UMI tag | Options to add | Notes |
 |---|---|---|---|---|
@@ -71,13 +71,10 @@ The defaults are `CB` and `UB`, the corrected barcode and UMI in Cell Ranger BAM
 | PacBio Iso-Seq, Kinnex single-cell | `CB` | `XM` | `--umi-tag XM` | see below |
 | Oxford Nanopore, `wf-single-cell` | `CB` | `UB` | none | |
 
-Tags can change between versions of a pipeline. To see what's in your BAM: `samtools view sample.bam | head -3`.
-
-- The barcodes file must hold the barcodes exactly as they are in the cell tag, including any `-1` suffix. If no reads at the variants have a listed barcode, a warning is printed.
-- Use the corrected UMI where there's a choice. UMIs aren't corrected here, so with a raw one each sequencing error in a UMI is counted as another molecule.
-- A read whose UMI is missing, empty or `-` (written by STARsolo for a UMI it couldn't assign) is skipped.
-- **PacBio:** PacBio's tag list also has `UB` for the corrected UMI, but says that no tool currently writes it; after `isoseq correct`, the corrected UMI is in `XM`. The BAM must be aligned (`pbmm2`) and indexed. Its barcodes have no `-1` suffix, and may be the reverse complement of the ones in the 10x barcode list. After `isoseq groupdedup` each read is already one molecule, with no base qualities, so `-bq` has no effect.
-- **Probe-based assays** (10x Flex, and Visium or Visium HD on FFPE tissue or with other probe-based chemistry) sequence a probe, not the sample's own RNA. The bases under a probe are always the probe's, so these BAMs can't be used to call variants there, whatever the tags: mutant cells would be counted as ref.
+- Use error-corrected UMIs when possible. Sequencing errors in UMIs are indistinguishable from unique molecules.
+- Reads whose UMI is missing, empty or `-` (used by STARsolo for unassigned UMIs) are skipped.
+- PacBio's tag list also has `UB` for the corrected UMI, but says that no tool currently writes it; after `isoseq correct`, the corrected UMI is in `XM`. After `isoseq groupdedup` each read is already one molecule, with no base qualities, so `-bq` has no effect.
+- Probe-based assays (10x Flex, Visium v2 (CytAssist), Visium on FFPE tissue, and Visium HD other than Visium HD 3') can't provide variant information and are thus not supported.
 - Methods with no UMI, such as Smart-seq2, aren't supported.
 
 #### scATAC and Multiome (`--atac`)
