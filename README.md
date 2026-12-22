@@ -49,6 +49,25 @@ Each read is counted at most once per variant. Where a read is split into severa
 
 The default is to assume the input bam is from scRNA and has CB and UB tags. If none of the reads with a listed barcode have a `UB` tag, the run stops and suggests `--atac`.
 
+UMIs are expected to be corrected for sequencing errors already. cb_sniffer groups reads by their exact `CB` and `UB`, so with uncorrected UMIs, an error in one splits a molecule into two and inflates the counts. The reads don't need to be deduplicated or collapsed into consensus reads first: cb_sniffer combines the reads of each UMI itself, and calls the UMI only if at least 75% of them agree.
+- **Short reads:** Cell Ranger corrects UMIs, and writes them to `UB` (the raw ones are in `UR`).
+- **Long reads:** UMI errors are more common, so correction matters more. For Oxford Nanopore data, we suggest EPI2ME's [wf-single-cell](https://github.com/epi2me-labs/wf-single-cell), which writes corrected UMIs to `UB` in its tagged BAM. Not every long-read pipeline does this: some put the raw UMI in `UB`, or the corrected one in another tag.
+
+#### Long reads (ONT, PacBio)
+Long-read BAMs are run the same way as short-read ones, but be careful with indels in homopolymers (runs of one base). Nanopore sequencing often gets the length of a run wrong, and such a read looks just like one with a 1-base insertion or deletion. In 10x 3' v3 data from an ONT PromethION, this is how often UMIs appeared to have a variant that wasn't there:
+
+| Variant | Alt UMIs |
+|---|---|
+| SNV | 0.3-2% |
+| 1-base deletion, not in a run | 0.5% |
+| 1-base deletion in a run of 4 | 5% |
+| 1-base deletion in a run of 5 | 17% |
+| 1-base deletion in a run of 6 or more | 36-42% |
+| 1-base insertion in a run of 5 / 6 / 7 | 3% / 5% / 13% |
+| 1-base insertion in a run of 8 or more | 28-39% |
+
+If any of the first 1000 reads at the variants is over 600 bases, the BAM is taken to be long reads, and a warning is printed (and logged) for each insertion or deletion of a homopolymer's own base in a run of 5 or more. These variants are still counted, but don't call a cell mutant from them alone. Raising `-bq` doesn't help: a cutoff of 20 left these rates about the same and lost more of the correct reads. Error rates depend on the platform, chemistry and basecaller; PacBio HiFi data wasn't tested.
+
 #### scATAC and Multiome (`--atac`)
 scATAC BAMs (Cell Ranger ATAC or ARC) have `CB` tags but no `UB` UMIs. With `--atac`:
 - Each fragment (read name) takes the place of a UMI. Both mates of a pair are counted, and the 75% consensus rule is applied per fragment, so overlapping mates count once and a fragment whose mates disagree is dropped.
@@ -101,6 +120,7 @@ An indexed FASTA (`samtools faidx`; bgzipped is fine): the reference the reads w
 - A read is called from its CIGAR only if it's aligned with no soft clip, splice or mismatch across the whole repeat the indel is in, plus 5 bases further on any side where the alignment stops at a clip or splice. Such a read is ref if it has no indel there, and alt if its only indel there is the variant.
 - Other reads near an indel, such as reads soft-clipped at an insertion or tandem duplication, or reads with a deletion near their end aligned as mismatches, are realigned. The part of the read near the indel, soft clips included, is aligned (Smith-Waterman, with BWA-MEM's scores) to the reference and to the reference with the indel applied. The read is called if it scores at least 3 better against one than the other. Reads that end inside the repeat score the same against both and aren't counted. A read that scores closer to one but covers the repeat with a different indel there, or with different inserted bases, is a third allele and isn't counted as either. Since an insertion in a repeat could be placed anywhere along it, an alt read must match the alt sequence across the whole repeat.
 - A read spliced across the repeat isn't counted.
+- Repeats are followed for up to 8000 bases either side of the variant. If a repeat runs further than that, a warning is printed, and the variant's counts may be wrong. Only reads that span a whole repeat can be called, so an indel in a long one needs long reads. Realigning them is slow in repeats of several kb: about 0.2 seconds per read at 3 kb, 0.8 at 6 kb and 5 at 15 kb.
 - Bases below `-bq` count for neither allele. A read with one in the repeat or the 5 bases either side, or in its inserted bases, is realigned rather than called from its CIGAR, and low-quality bases are replaced by N (which scores 0 against any base) before it is realigned. A read whose low-quality bases are the ones that tell ref from alt, such as an insertion's bases, isn't counted.
 - Complex variants (ref and alt differ in length after trimming, e.g. `ACCT` / `GCGGGAAA`) can be aligned in many ways: as mismatches plus an insertion or deletion, as a deletion next to an insertion, or soft-clipped. A read is called ref from its CIGAR if it matches the reference across the substitution and 5 bases either side, as above. Every other read that reaches the substitution is realigned to the reference and to the reference with the substitution applied.
 
