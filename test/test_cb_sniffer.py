@@ -155,6 +155,53 @@ def test_malformed_line_raises(line, message):
 		GenomicPosition(line)
 
 
+@pytest.mark.parametrize('start,end,ref,alt', [
+	(100, 100, 'T', 'C'),
+	(100, 100, 't', 'n'),       # any case, and N
+	(1, 1, 'T', 'C'),
+	(100, 102, 'ATC', 'GGC'),
+	(100, 101, 'CT', '-'),
+	(100, 102, 'ACT', 'A'),
+	(100, 100, 'A', 'AAC'),
+	(100, 103, 'ACCT', 'GCGGGAAA'),
+	(100, 100, '-', 'AC'),
+	(100, 101, '-', 'AC'),      # MAF: end = base after the insertion
+])
+def test_tsv_row_accepted(start, end, ref, alt):
+	GenomicPosition.from_fields('1', start, end, ref, alt, 'g', 't').check_tsv()
+
+
+@pytest.mark.parametrize('allele', ['<DEL>', '*', '', 'A-', '--', '.', 'A,C', 'R', 'T[2:100['])
+@pytest.mark.parametrize('column', ['ref', 'var'])
+def test_tsv_invalid_allele(column, allele):
+	ref, alt = (allele, 'A') if column == 'ref' else ('A', allele)
+	v = GenomicPosition.from_fields('1', 100, 100, ref, alt, 'g', 't')
+	with pytest.raises(ValueError) as e:
+		v.check_tsv()
+	assert 'invalid {} allele {!r}'.format(column, allele) in str(e.value)
+
+
+@pytest.mark.parametrize('start,end,ref,alt,message,zero_based', [
+	(99, 100, 'T', 'C', 'expected stop 99 for start 99 and a 1-base ref, found 100', True),
+	(99, 101, 'CT', '-', 'expected stop 100 for start 99 and a 2-base ref, found 101', True),
+	(99, 100, 'A', 'AAC', 'expected stop 99 for', True),
+	(100, 100, 'CT', '-', 'expected stop 101 for', False),    # stop = start, whatever the ref
+	(100, 103, 'CT', '-', 'expected stop 101 for', False),
+	(100, 99, 'T', 'C', 'expected stop 100 for', False),
+	(100, 99, '-', 'AC', 'expected stop 100 or 101 for an insertion after base 100, found 99', False),
+	(100, 102, '-', 'AC', 'expected stop 100 or 101 for', False),
+	(0, 1, 'T', 'C', 'start must be at least 1 (coordinates are 1-based), found 0', False),
+	(0, 1, '-', 'AC', 'start must be at least 1', False),
+	(-5, -5, 'T', 'C', 'start must be at least 1', False),
+])
+def test_tsv_inconsistent_coordinates(start, end, ref, alt, message, zero_based):
+	v = GenomicPosition.from_fields('1', start, end, ref, alt, 'g', 't')
+	with pytest.raises(ValueError) as e:
+		v.check_tsv()
+	assert message in str(e.value)
+	assert ('looks 0-based' in str(e.value)) == zero_based
+
+
 def test_extra_columns_and_crlf_allowed():
 	v = GenomicPosition('1\t100\t100\tA\tT\tg\tsnp\textra\r\n')
 	assert (v.start, v.ref, v.alt, v.event) == (100, 'A', 'T', 'snp')
@@ -980,6 +1027,28 @@ def test_malformed_line_dies(tmp_path):
 	err = run_expecting_error(tmp_path, '\n'.join(lines) + '\n')
 	assert 'line 4: expected at least 7 tab-separated columns, found 1' in err
 	assert repr(lines[3]) in err
+
+
+@pytest.mark.parametrize('row,message', [
+	('1\t13625741\t13625741\tT\t<DEL>\tg\tdel', "invalid var allele '<DEL>'"),
+	('1\t13625740\t13625741\tT\tC\tg\tsnp', 'expected stop 13625740 for start 13625740'),
+])
+def test_invalid_tsv_row_dies(tmp_path, row, message):
+	lines = open(VARIANTS).read().splitlines()
+	lines[3] = row
+	err = run_expecting_error(tmp_path, '\n'.join(lines) + '\n')
+	assert 'variants.tsv: line 4: ' + message in err
+	assert repr(row) in err
+
+
+def test_vcf_end_not_checked(tmp_path):
+	"""a VCF record's END can disagree with its ref: the tsv check doesn't apply"""
+	vcf = tmp_path / 'v.vcf'
+	vcf.write_text('##fileformat=VCFv4.2\n##contig=<ID=1,length=195471971>\n'
+				   '##INFO=<ID=END,Number=1,Type=Integer,Description="End">\n'
+				   '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n'
+				   '1\t13625741\t.\tT\tC\t.\tPASS\tEND=13625750\n')
+	assert [(x.start, x.end, x.kind) for x in read_variants(str(vcf))] == [(13625741, 13625750, 'snp')]
 
 
 def test_empty_variant_file_dies(tmp_path):

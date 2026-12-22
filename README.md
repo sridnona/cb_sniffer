@@ -91,26 +91,25 @@ Either a VCF/BCF file (plain, gzipped or bgzipped, no index needed) or a tab-sep
 
 ##### TSV
 ```{shell}
-chrm	start	stop	ref	var	gene_name	trv_type
+chr	start	stop	ref	var	gene_name	trv_type
 19	4xxx	4xxx	G	A	gene_name	silent/misense/frame_shift  
 ```
 
 The header line is optional. The first line is treated as a header if it starts with `#` or its `start` column isn't an integer; otherwise it's read as a variant.
 
-Accepted `ref`/`var` notations (`start` is 1-based; `stop` isn't used):
+Accepted `ref`/`var` notations (`start` and `stop` are 1-based and inclusive):
 
-| Event | Example ref / var | `start` |
-|-------|-------------------|---------|
-| SNV | `G` / `A` | the base |
-| Multi-base substitution | `ATC` / `GGC` | first base |
-| Deletion, dash style | `CT` / `-` | first deleted base |
-| Insertion, dash style | `-` / `AC` | base before the insertion |
-| Deletion, VCF style | `ACT` / `A` | anchor base (VCF POS) |
-| Insertion, VCF style | `A` / `AAC` | anchor base (VCF POS) |
-| Complex (unequal-length substitution) | `ACCT` / `GCGGGAAA` | first base |
+| Event | Example ref / var | `start` | `stop` |
+|-------|-------------------|---------|--------|
+| SNV | `G` / `A` | the base | same as `start` |
+| Multi-base substitution | `ATC` / `GGC` | first base | last base |
+| Deletion, dash style | `CT` / `-` | first deleted base | last deleted base |
+| Insertion, dash style | `-` / `AC` | base before the insertion | same as `start`, or `start` + 1 (MAF) |
+| Deletion, VCF style | `ACT` / `A` | anchor base (VCF POS) | last base of `ref` |
+| Insertion, VCF style | `A` / `AAC` | anchor base (VCF POS) | same as `start` |
+| Complex (unequal-length substitution) | `ACCT` / `GCGGGAAA` | first base | last base of `ref` |
 
-Shared padding bases are trimmed, so `TG` / `CG` is counted as the SNV `T` / `C`, and `ACCT` / `ACGGGAAT` as the complex variant `C` / `GGGAA` at the third base. A variant whose ref and alt are the same is skipped with a warning.
-For multi-base substitutions, only reads covering every base without a gap are counted, and every base must pass `-bq`: a single base below it drops the read.
+0-based coordintes or unsupported characters will cause an error.
 
 #### Reference (`-r`, required)
 An indexed FASTA (`samtools faidx`; bgzipped is fine): the reference the reads were aligned to. `-r` is now required. Earlier versions made it optional, and without it matched indels only at the exact position given.
