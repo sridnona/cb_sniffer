@@ -95,6 +95,33 @@ class GenomicPosition:
 			kind = 'none'  # ref == alt
 		self.kind, self.pos, self.var_ref, self.var_alt = kind, pos, ref, alt
 
+	def check_tsv(self):
+		"""
+		check a tsv row's alleles and 1-based inclusive coordinates. Not used for
+		VCF records, whose end comes from pysam
+		:raises ValueError: if an allele isn't '-' or bases, start is below 1, or
+		 end doesn't match start and ref
+		"""
+		for name, allele in (('ref', self.ref), ('var', self.alt)):
+			if allele != '-' and (not allele or set(allele.upper()) - set('ACGTN')):
+				raise ValueError("invalid {} allele {!r}: expected - or a string of A, C, G, T or N".format(
+					name, allele))
+		if self.start < 1:
+			raise ValueError("start must be at least 1 (coordinates are 1-based), found {}".format(self.start))
+		if self.ref == '-':
+			# start is the base before the insertion; a MAF gives the base after it as end
+			if self.end not in (self.start, self.start + 1):
+				raise ValueError("expected stop {} or {} for an insertion after base {}, found {}".format(
+					self.start, self.start + 1, self.start, self.end))
+			return
+		expected = self.start + len(self.ref) - 1
+		if self.end != expected:
+			hint = ''
+			if self.end == expected + 1:
+				hint = ". The row looks 0-based (BED-like); start must be 1-based"
+			raise ValueError("expected stop {} for start {} and a {}-base ref, found {}{}".format(
+				expected, self.start, len(self.ref), self.end, hint))
+
 	def classify(self):
 		"""
 		:return: 'snp', 'mnp', 'ins', 'del', 'complex' or 'none'
@@ -143,7 +170,8 @@ class GenomicPosition:
 					barc[lines] = 1
 		return barc
 
-	def count_barcodes(self, pile, bar, mapq=0, baseq=0, fasta=None, atac=False):
+	def count_barcodes(self, pile, bar, mapq=0, baseq=0, fasta=None, atac=False,
+					   cell_tag='CB', umi_tag='UB'):
 		"""
 
 		:param pile: open pysam.AlignmentFile
@@ -156,6 +184,7 @@ class GenomicPosition:
 		:param atac: scATAC mode: there are no UMIs, so each fragment (read
 		 name) stands in for a UMI, and secondary and duplicate reads are
 		 skipped as well as QC-fail ones (which are skipped in either mode)
+		:param cell_tag, umi_tag: BAM tags holding the cell barcode and the UMI
 		:return: two dicts 1) CB:UB barcodes of all counted reads, by read name
 		2) dict with ref and alt CB:UB barcodes (CB:read name in atac mode)
 		"""
@@ -172,11 +201,9 @@ class GenomicPosition:
 				return False
 			if aln.flag & (ATAC_SKIP_FLAGS if atac else SKIP_FLAGS):
 				return False
-			try:
-				# only look at known good barcodes
-				return aln.get_tag('CB') in bar and (atac or aln.has_tag('UB'))
-			except KeyError:  # no CB tag
-				return False
+			# only look at known good barcodes
+			return (tag_value(aln, cell_tag) in bar and
+					(atac or tag_value(aln, umi_tag) is not None))
 
 		if self.kind in ('ins', 'del', 'complex'):
 			ref = RefWindow(fasta, self.chrm, self.pos - 1, self.pos + len(self.var_ref))
@@ -186,7 +213,8 @@ class GenomicPosition:
 			# fragment, and consensus_calling() drops it if they disagree
 			reads = self.snp_reads(pile, baseq, keep, ignore_overlaps=not atac)
 		for aln, allele in read_once(reads):
-			ustring = aln.get_tag('CB') + ':' + (aln.query_name if atac else aln.get_tag('UB'))
+			ustring = tag_value(aln, cell_tag) + ':' + (
+				aln.query_name if atac else tag_value(aln, umi_tag))
 			barUcodes[aln.query_name].append(ustring)
 			bar_count[allele].append(ustring)
 		return barUcodes, bar_count
@@ -256,9 +284,25 @@ class GenomicPosition:
 			return self.pos - 1, self.var_ref, len(self.var_ref)
 		return self.pos, self.var_alt, 0
 
-	def indel_reads(self, pile, ref, keep, baseq=0):
+	def repeat_bounds(self, ref):
 		"""
 		:param ref: RefWindow around the variant
+		:return: (variant, lo, hi) for an insertion, deletion or complex variant:
+		 the variant as (p, seq, ref_len), left-aligned unless it's complex, and
+		 the 0-based reference bases flanking the repeat it's in
+		"""
+		if self.kind == 'complex':
+			p, seq, ref_len = self.pos - 1, self.var_alt, len(self.var_ref)
+			return ((p, seq, ref_len),) + complex_span(p, ref_len, seq, ref)
+		p, seq, ref_len = self.indel_event()
+		variant = left_align(p, seq, ref) + (ref_len,)
+		right = right_align(p, seq, ref_len, ref)[0]
+		return variant, variant[0] - 1, right + ref_len
+
+	def indel_reads(self, pile, ref, keep, baseq=0):
+		"""
+		:param ref: RefWindow around the variant. It's widened if the repeat
+		 the variant is in runs up to its edge
 		:param keep: function, False for reads to skip before checking their allele
 		:param baseq: bases below this quality are ignored: a read with one in
 		 the region the CIGAR is checked over is realigned, and they are
@@ -282,17 +326,18 @@ class GenomicPosition:
 		bases an alt read could be shifted over (see complex_span()), and
 		every other read nearby is realigned.
 		"""
-		if self.kind == 'complex':
-			p, seq, ref_len = self.pos - 1, self.var_alt, len(self.var_ref)
-			variant = (p, seq, ref_len)
-			lo, hi = complex_span(p, ref_len, seq, ref)
-			haps = Haplotypes(ref, p, ref_len, seq, lo, hi)
-		else:
-			p, seq, ref_len = self.indel_event()
-			variant = left_align(p, seq, ref) + (ref_len,)
-			right = right_align(p, seq, ref_len, ref)[0]
-			lo, hi = variant[0] - 1, right + ref_len  # ref bases flanking the repeat
-			haps = Haplotypes(ref, variant[0], ref_len, '' if ref_len else variant[1], lo, hi)
+		variant, lo, hi = self.repeat_bounds(ref)
+		# very few variants are in a repeat this long. Only reads long enough to
+		# span it can be called, but they need its real ends, and bases past them
+		while ref.cut_short(lo, hi, REPEAT_MARGIN) and ref.widen():
+			variant, lo, hi = self.repeat_bounds(ref)
+		if ref.cut_short(lo, hi):
+			warn("the repeat this variant is in runs past the reference sequence "
+				 "loaded around it, so its reads may be missed or miscounted: "
+				 "{}\t{}\t{}\t{}".format(self.chrm, self.start, self.ref, self.alt))
+		p, seq, ref_len = variant
+		# a deletion's seq is the bases it deletes, which the alt doesn't have
+		haps = Haplotypes(ref, p, ref_len, '' if self.kind == 'del' else seq, lo, hi)
 		# a read aligned just short of the repeat can still reach it with a soft clip
 		reach = len(seq) + FLANK
 		for aln in pile.fetch(self.chrm, max(0, lo - reach), hi + reach + 1):
@@ -438,20 +483,68 @@ class GenomicPosition:
 		return snp
 
 
+# most reference bases loaded either side of a variant. A limit is needed as
+# realigning a read that spans a repeat takes time and memory that grow with the
+# square of the repeat's length
+MAX_PAD = 8000
+# the window is widened if the repeat ends within this many bases of its edge,
+# since reads are matched to the bases past the repeat too
+REPEAT_MARGIN = 100
+# reads longer than this are from a long-read sequencer. Illumina's longest are
+# 300 bases, or just under 600 if overlapping mates were merged into one read
+SHORT_READ_MAX = 600
+# in long-read BAMs, warn about indels in homopolymers of at least this many bases.
+# In ONT data, about 17% of UMIs appear to have a 1-base deletion in a run of 5,
+# and about 40% in runs of 6 or more
+HOMOPOLYMER_WARN = 5
+
+
 class RefWindow:
 	"""reference bases around a variant, using 0-based coordinates"""
 
 	def __init__(self, fasta, chrm, start, end, pad=1000):
+		self.fasta, self.chrm = fasta, chrm
+		self.center = start, end
+		self.contig_end = fasta.get_reference_length(chrm)
+		self.load(pad)
+
+	def load(self, pad):
+		"""read the reference from pad bases before the variant to pad after it"""
+		start, end = self.center
+		self.pad = pad
 		self.start = max(0, start - pad)
-		self.seq = fasta.fetch(chrm, self.start, end + pad).upper()
+		self.seq = self.fasta.fetch(self.chrm, self.start, end + pad).upper()
 		self.end = self.start + len(self.seq)
+
+	def widen(self):
+		"""
+		double the bases loaded either side of the variant, up to MAX_PAD
+		:return: False if it's already that wide, so nothing changed
+		"""
+		if self.pad >= MAX_PAD:
+			return False
+		self.load(min(2 * self.pad, MAX_PAD))
+		return True
 
 	def base(self, i):
 		i -= self.start
 		return self.seq[i] if 0 <= i < len(self.seq) else None
 
 	def bases(self, i, n):
-		return self.seq[i - self.start:i - self.start + n]
+		""":return: n bases from i, leaving out any that are outside the window"""
+		# clamped: a negative index would wrap around to the window's other end
+		return self.seq[max(0, i - self.start):max(0, i - self.start + n)]
+
+	def cut_short(self, lo, hi, margin=0):
+		"""
+		:param lo, hi: 0-based reference bases flanking the repeat a variant is
+		 in, from left_align() and right_align(), or complex_span()
+		:param margin: also True if either is within this many bases of the edge
+		:return: True if either was stopped by the edge of the window, so the
+		 repeat may carry on past it. The end of the contig doesn't count
+		"""
+		return ((lo - margin <= self.start and self.start > 0) or
+				(hi + margin >= self.end - 1 and self.end < self.contig_end))
 
 
 def left_align(p, seq, ref):
@@ -1206,22 +1299,46 @@ def read_once(calls):
 	return [(aln, allele) for _, aln, allele in best.values()]
 
 
-def has_umis(bam, variants, bar, sample=1000):
+def tag_value(aln, tag):
 	"""
-	look at reads around the variants for UB (UMI) tags
+	:param aln: pysam.AlignedSegment
+	:param tag: name of a cell barcode or UMI tag
+	:return: its value as a string, since some pipelines number their cells
+	 (BD Rhapsody), or None if the read doesn't have one. STARsolo writes '-'
+	 for a barcode or UMI it couldn't assign
+	"""
+	try:
+		value = str(aln.get_tag(tag))
+	except KeyError:
+		return None
+	return None if value in ('', '-') else value
+
+
+def tag_name(name):
+	"""argparse type: check that name can be a BAM tag"""
+	if not re.fullmatch('[A-Za-z][A-Za-z0-9]', name):
+		raise argparse.ArgumentTypeError(
+			"{!r} isn't a BAM tag (two characters, such as CB)".format(name))
+	return name
+
+
+def has_umis(bam, variants, bar, sample=1000, cell_tag='CB', umi_tag='UB'):
+	"""
+	look at reads around the variants for UMI tags
 	:param bam: open pysam.AlignmentFile
 	:param variants: list of GenomicPosition
 	:param bar: good barcodes dict
-	:param sample: stop after this many reads with a good CB barcode
-	:return: True if any of them has a UB tag, False if none do, None if
-	 no reads with a good CB barcode were found
+	:param sample: stop after this many reads with a good cell barcode
+	:param cell_tag, umi_tag: BAM tags holding the cell barcode and the UMI
+	:return: True if any of them has a UMI, False if none do, None if
+	 no reads with a good cell barcode were found
 	"""
 	seen = 0
 	for x in variants:
 		for aln in bam.fetch(x.chrm, max(0, x.pos - 1), x.pos + 1):
-			if not aln.has_tag('CB') or aln.get_tag('CB') not in bar:
+			if tag_value(aln, cell_tag) not in bar:
 				continue
-			if aln.has_tag('UB'):
+			if tag_value(aln, umi_tag) is not None:
 				return True
 			seen += 1
 			if seen >= sample:
@@ -1241,6 +1358,45 @@ def check_ref_allele(x, fasta):
 	if found != x.ref.upper():
 		warn("ref allele doesn't match the reference ({}), counting anyway: "
 			 "{}\t{}\t{}\t{}".format(found or 'past the end', x.chrm, x.start, x.ref, x.alt))
+
+
+def is_long_read(bam, variants, sample=1000):
+	"""
+	look at reads around the variants for one longer than short-read
+	sequencers make
+	:param bam: open pysam.AlignmentFile
+	:param variants: list of GenomicPosition
+	:param sample: stop after this many reads
+	:return: True if the BAM looks like long reads (ONT or PacBio)
+	"""
+	seen = 0
+	for x in variants:
+		for aln in bam.fetch(x.chrm, max(0, x.pos - 1), x.pos + 1):
+			if aln.query_length > SHORT_READ_MAX:
+				return True
+			seen += 1
+			if seen >= sample:
+				return False
+	return False
+
+
+def check_homopolymer(x, fasta):
+	"""
+	warn if a variant adds or removes bases of a homopolymer long enough that
+	long reads often get its length wrong. Only for long-read BAMs
+	:param x: GenomicPosition
+	:param fasta: pysam.FastaFile
+	"""
+	if x.kind not in ('ins', 'del'):
+		return
+	ref = RefWindow(fasta, x.chrm, x.pos - 1, x.pos + len(x.var_ref))
+	(_, seq, _), lo, hi = x.repeat_bounds(ref)
+	run = hi - lo - 1
+	if len(set(seq.upper())) == 1 and run >= HOMOPOLYMER_WARN:
+		warn("long reads, and this indel is in a run of {}{} {}s. Sequencing errors "
+			 "there look like the variant, so its alt counts may be wrong: "
+			 "{}\t{}\t{}\t{}".format('at least ' if ref.cut_short(lo, hi) else '',
+								   run, seq[0].upper(), x.chrm, x.start, x.ref, x.alt))
 
 
 def warn(msg):
@@ -1346,6 +1502,7 @@ def read_variants(path, pass_only=False):
 			for line_num, lines in enumerate(regions, start=start):
 				try:
 					x = GenomicPosition(lines)
+					x.check_tsv()
 				except ValueError as e:
 					die("{}: line {}: {}: {!r}".format(path, line_num, e, lines.rstrip('\r\n')))
 				yield x
@@ -1491,8 +1648,13 @@ if __name__ == '__main__':
 							 'soft-clipped reads at indels, and to decode CRAM input')
 	parser.add_argument("--pass-only", action='store_true',
 						help='VCF input: skip records whose FILTER is not PASS or .')
+	parser.add_argument("--cell-tag", type=tag_name, default='CB', metavar='TAG',
+						help='BAM tag holding the cell barcode. Default: CB')
+	parser.add_argument("--umi-tag", type=tag_name, default='UB', metavar='TAG',
+						help='BAM tag holding the UMI. Default: UB. The README lists the '
+							 'tags that common single-cell technologies use')
 	parser.add_argument("--atac", action='store_true',
-						help='scATAC BAM (no UB/UMI tags): count each fragment (read pair) '
+						help='scATAC BAM (no UMI tags): count each fragment (read pair) '
 							 'once in place of a UMI, and skip duplicate, secondary '
 							 'and QC-fail reads')
 	parser.add_argument("--write-mtx", action='store_true',
@@ -1531,13 +1693,23 @@ if __name__ == '__main__':
 	missing = missing_chroms(variant_list, bam.references, bam_file)
 	if missing:
 		die(missing)
-	umis = has_umis(bam, variant_list, bars)
+	umis = has_umis(bam, variant_list, bars, cell_tag=args.cell_tag, umi_tag=args.umi_tag)
+	if umis is None:
+		warn("{}: no reads at the variants have a listed barcode in their {} tag. If there "
+			 "should be some, check that the barcodes are written the same way in the BAM "
+			 "and the barcodes file (including any -1 suffix), and that --cell-tag is right"
+			 .format(bam_file, args.cell_tag))
 	if umis is False and not args.atac:
-		die("{}: none of the reads with a listed CB barcode have a UB (UMI) tag. "
-			"scATAC BAMs have no UMIs: rerun with --atac".format(bam_file))
+		die("{}: none of the reads with a listed cell barcode ({} tag) have a UMI ({} tag). "
+			"If the UMI is in another tag, give it with --umi-tag. "
+			"scATAC BAMs have no UMIs: rerun with --atac"
+			.format(bam_file, args.cell_tag, args.umi_tag))
 	if umis and args.atac:
-		warn("{}: --atac given, but reads have UB (UMI) tags; is this a scRNA BAM? "
-			 "Counting fragments, not UMIs".format(bam_file))
+		warn("{}: --atac given, but reads have UMIs ({} tag); is this a scRNA BAM? "
+			 "Counting fragments, not UMIs".format(bam_file, args.umi_tag))
+	if is_long_read(bam, variant_list):
+		for x in variant_list:
+			check_homopolymer(x, fasta)
 	matrix = MatrixOutput(outfile + '_matrix', bars) if args.write_mtx else None
 	with bam, open(outfile + '_AllCounts.tsv', 'w+') as var, \
 			open(outfile + '_counts_CB.tsv', 'w+') as CB, \
@@ -1564,7 +1736,8 @@ if __name__ == '__main__':
 				warn("skipping variant with the same ref and alt: "
 					 "{}\t{}\t{}\t{}".format(x.chrm, x.start, x.ref, x.alt))
 				continue
-			barcode_counts = x.count_barcodes(bam, bars, mq, bq, fasta, args.atac)
+			barcode_counts = x.count_barcodes(bam, bars, mq, bq, fasta, args.atac,
+											  args.cell_tag, args.umi_tag)
 			# print(check_classify[0])
 			counters = x.consensus_calling(barcode_counts[0], barcode_counts[1], var, UB, CB, matrix)
 

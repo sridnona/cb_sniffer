@@ -27,6 +27,7 @@ REFERENCE = os.path.join(TEST_DIR, 'reference.fa.gz')  # N except +-3 kb around 
 BARCODES = os.path.join(TEST_DIR, 'barcodes.tsv')
 
 sys.path.insert(0, REPO_DIR)
+import cb_sniffer  # noqa: E402
 from cb_sniffer import (GenomicPosition, is_vcf, read_variants, left_align, right_align,  # noqa: E402
 						local_score, Haplotypes, RefWindow, complex_span, low_quals, mask_low_quality,
 						MatrixOutput, unique_names)
@@ -153,6 +154,53 @@ def test_read_allele_snp():
 def test_malformed_line_raises(line, message):
 	with pytest.raises(ValueError, match=message):
 		GenomicPosition(line)
+
+
+@pytest.mark.parametrize('start,end,ref,alt', [
+	(100, 100, 'T', 'C'),
+	(100, 100, 't', 'n'),       # any case, and N
+	(1, 1, 'T', 'C'),
+	(100, 102, 'ATC', 'GGC'),
+	(100, 101, 'CT', '-'),
+	(100, 102, 'ACT', 'A'),
+	(100, 100, 'A', 'AAC'),
+	(100, 103, 'ACCT', 'GCGGGAAA'),
+	(100, 100, '-', 'AC'),
+	(100, 101, '-', 'AC'),      # MAF: end = base after the insertion
+])
+def test_tsv_row_accepted(start, end, ref, alt):
+	GenomicPosition.from_fields('1', start, end, ref, alt, 'g', 't').check_tsv()
+
+
+@pytest.mark.parametrize('allele', ['<DEL>', '*', '', 'A-', '--', '.', 'A,C', 'R', 'T[2:100['])
+@pytest.mark.parametrize('column', ['ref', 'var'])
+def test_tsv_invalid_allele(column, allele):
+	ref, alt = (allele, 'A') if column == 'ref' else ('A', allele)
+	v = GenomicPosition.from_fields('1', 100, 100, ref, alt, 'g', 't')
+	with pytest.raises(ValueError) as e:
+		v.check_tsv()
+	assert 'invalid {} allele {!r}'.format(column, allele) in str(e.value)
+
+
+@pytest.mark.parametrize('start,end,ref,alt,message,zero_based', [
+	(99, 100, 'T', 'C', 'expected stop 99 for start 99 and a 1-base ref, found 100', True),
+	(99, 101, 'CT', '-', 'expected stop 100 for start 99 and a 2-base ref, found 101', True),
+	(99, 100, 'A', 'AAC', 'expected stop 99 for', True),
+	(100, 100, 'CT', '-', 'expected stop 101 for', False),    # stop = start, whatever the ref
+	(100, 103, 'CT', '-', 'expected stop 101 for', False),
+	(100, 99, 'T', 'C', 'expected stop 100 for', False),
+	(100, 99, '-', 'AC', 'expected stop 100 or 101 for an insertion after base 100, found 99', False),
+	(100, 102, '-', 'AC', 'expected stop 100 or 101 for', False),
+	(0, 1, 'T', 'C', 'start must be at least 1 (coordinates are 1-based), found 0', False),
+	(0, 1, '-', 'AC', 'start must be at least 1', False),
+	(-5, -5, 'T', 'C', 'start must be at least 1', False),
+])
+def test_tsv_inconsistent_coordinates(start, end, ref, alt, message, zero_based):
+	v = GenomicPosition.from_fields('1', start, end, ref, alt, 'g', 't')
+	with pytest.raises(ValueError) as e:
+		v.check_tsv()
+	assert message in str(e.value)
+	assert ('looks 0-based' in str(e.value)) == zero_based
 
 
 def test_extra_columns_and_crlf_allowed():
@@ -982,6 +1030,28 @@ def test_malformed_line_dies(tmp_path):
 	assert repr(lines[3]) in err
 
 
+@pytest.mark.parametrize('row,message', [
+	('1\t13625741\t13625741\tT\t<DEL>\tg\tdel', "invalid var allele '<DEL>'"),
+	('1\t13625740\t13625741\tT\tC\tg\tsnp', 'expected stop 13625740 for start 13625740'),
+])
+def test_invalid_tsv_row_dies(tmp_path, row, message):
+	lines = open(VARIANTS).read().splitlines()
+	lines[3] = row
+	err = run_expecting_error(tmp_path, '\n'.join(lines) + '\n')
+	assert 'variants.tsv: line 4: ' + message in err
+	assert repr(row) in err
+
+
+def test_vcf_end_not_checked(tmp_path):
+	"""a VCF record's END can disagree with its ref: the tsv check doesn't apply"""
+	vcf = tmp_path / 'v.vcf'
+	vcf.write_text('##fileformat=VCFv4.2\n##contig=<ID=1,length=195471971>\n'
+				   '##INFO=<ID=END,Number=1,Type=Integer,Description="End">\n'
+				   '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n'
+				   '1\t13625741\t.\tT\tC\t.\tPASS\tEND=13625750\n')
+	assert [(x.start, x.end, x.kind) for x in read_variants(str(vcf))] == [(13625741, 13625750, 'snp')]
+
+
 def test_empty_variant_file_dies(tmp_path):
 	assert 'variant file is empty' in run_expecting_error(tmp_path, '')
 
@@ -1251,7 +1321,7 @@ def test_no_umis_without_atac_dies(tmp_path):
 	"""issue #17: an ATAC BAM used to give empty output with no error"""
 	result, rows = run_atac(tmp_path, ATAC_SNV_READS, opts=())
 	assert result.returncode == 1
-	assert 'have a UB (UMI) tag' in result.stderr and '--atac' in result.stderr
+	assert 'have a UMI (UB tag)' in result.stderr and '--atac' in result.stderr
 	assert rows is None and not list(tmp_path.glob('out_*.tsv'))
 
 
@@ -1384,13 +1454,13 @@ def test_atac_with_umis_warns(tmp_path, default_run):
 	"""--atac on a scRNA BAM warns; every read with a CB is counted as its own fragment"""
 	cmd = [sys.executable, SCRIPT, '-r', REFERENCE, '--atac', BAM, VARIANTS, BARCODES, 'out']
 	result = subprocess.run(cmd, cwd=str(tmp_path), check=True, capture_output=True, text=True)
-	assert '--atac given, but reads have UB (UMI) tags' in result.stderr
+	assert '--atac given, but reads have UMIs (UB tag)' in result.stderr
 
 
 def test_rna_bam_passes_umi_check(tmp_path):
 	cmd = [sys.executable, SCRIPT, '-r', REFERENCE, BAM, VARIANTS, BARCODES, 'out']
 	result = subprocess.run(cmd, cwd=str(tmp_path), check=True, capture_output=True, text=True)
-	assert 'UB (UMI) tag' not in result.stderr
+	assert 'UB tag' not in result.stderr
 
 
 # --- scATAC (--atac), real data ---------------------------------------------------
@@ -1441,7 +1511,7 @@ def test_real_atac_without_flag_dies(tmp_path):
 
 def test_real_atac_no_umi_warning(atac_run):
 	result, _ = atac_run
-	assert 'UB (UMI) tag' not in result.stderr
+	assert 'UB tag' not in result.stderr
 
 
 # fragments (ref + alt) / alt fragments, checked against an independent pysam count
@@ -1799,3 +1869,318 @@ def test_barcode_with_a_colon_dies(tmp_path):
 	result = run_with_barcodes(tmp_path, barcode_list() + ['A:B'], '--write-mtx')
 	assert result.returncode == 1 and "'A:B' contains ':'" in result.stderr
 	assert not list(tmp_path.glob('out_*'))
+
+
+# --cell-tag and --umi-tag
+
+def retag(src, dest, change):
+	"""copy a BAM, passing each read's tags through change(dict) -> dict"""
+	import pysam
+	with pysam.AlignmentFile(src) as bam, pysam.AlignmentFile(dest, 'wb', template=bam) as out:
+		for a in bam:
+			a.set_tags(list(change(dict(a.get_tags())).items()))
+			out.write(a)
+	pysam.index(dest)
+	return dest
+
+
+def assert_same_output(a, b):
+	assert [normalized(r) for r in a['AllCounts']] == [normalized(r) for r in b['AllCounts']]
+	for name in ('counts_CB', 'counts_UB'):
+		assert sorted(map(str, a[name])) == sorted(map(str, b[name]))
+
+
+@pytest.mark.parametrize('cell,umi', [('CB', 'XM'), ('XC', 'XM'), ('sb', 'UB')])
+def test_custom_tags_give_the_same_counts(tmp_path, default_run, cell, umi):
+	"""the test data with its tags renamed, and wrong values in CB/UB if they're not in use"""
+	def change(tags):
+		cb, ub = tags.pop('CB', None), tags.pop('UB', None)
+		tags.update(CB='AAACCTGAGAATGTTG-1', UB='AAAAAAAAAA')
+		for tag, value in ((cell, cb), (umi, ub)):
+			tags.pop(tag, None)
+			if value is not None:
+				tags[tag] = value
+		return tags
+	bam = retag(BAM, str(tmp_path / 'retagged.bam'), change)
+	assert_same_output(run(tmp_path, '--cell-tag', cell, '--umi-tag', umi, bam=bam), default_run)
+
+
+def tagged_bam(tmp_path, change, reads=None):
+	"""CELL1-1 has an alt and a ref UMI, CELL2-1 has one ref UMI; tags go through change()"""
+	reads = reads or [with_umi(atac_read('r1', 'CELL1-1', True), 'U1'),
+					  with_umi(atac_read('r2', 'CELL1-1'), 'U2'),
+					  with_umi(atac_read('r3', 'CELL2-1'), 'U3')]
+	return retag(write_atac_bam(tmp_path, reads), str(tmp_path / 'tagged.bam'), change)
+
+
+def run_tagged(tmp_path, bam, *opts, cells=('CELL1-1', 'CELL2-1')):
+	"""run on a BAM from tagged_bam(); return (CompletedProcess, AllCounts row or None)"""
+	import pysam
+	(tmp_path / 'bc.tsv').write_text(''.join(c + '\n' for c in cells))
+	(tmp_path / 'v.tsv').write_text('1\t100\t100\tA\tC\tg\tsnp\n')
+	(tmp_path / 'ref.fa').write_text('>1\n' + 'A' * 1000 + '\n')
+	pysam.faidx(str(tmp_path / 'ref.fa'))
+	result = subprocess.run([sys.executable, SCRIPT, '-r', 'ref.fa', *opts, bam, 'v.tsv', 'bc.tsv', 'out'],
+							cwd=str(tmp_path), capture_output=True, text=True)
+	out = tmp_path / 'out_AllCounts.tsv'
+	return result, read_tsv(str(out))[0] if out.exists() else None
+
+
+def test_integer_cell_tag(tmp_path):
+	"""BD Rhapsody numbers its cells, and the tag can be stored as an integer"""
+	number = {'CELL1-1': 7, 'CELL2-1': 70}
+	bam = tagged_bam(tmp_path, lambda t: {'CB': number[t['CB']], 'MA': t['UB']})
+	result, row = run_tagged(tmp_path, bam, '--umi-tag', 'MA', cells=('7', '70'))
+	assert result.returncode == 0, result.stderr
+	assert (row['UB_DEPTH'], row['UB_ALT'], row['CB:UB_barcodes']) == ('3', '1', '7:U1')
+
+
+@pytest.mark.parametrize('missing', ['-', ''])
+def test_unassigned_umi_is_skipped(tmp_path, missing):
+	"""STARsolo writes UB:Z:- for a UMI it couldn't assign. That isn't a UMI shared by those reads"""
+	reads = [with_umi(atac_read('r1', 'CELL1-1', True), 'U1'),
+			 with_umi(atac_read('r2', 'CELL1-1', True), 'none'),
+			 with_umi(atac_read('r3', 'CELL2-1', True), 'none')]
+	bam = tagged_bam(tmp_path, lambda t: dict(t, UB=missing if t['UB'] == 'none' else t['UB']), reads)
+	result, row = run_tagged(tmp_path, bam)
+	assert result.returncode == 0, result.stderr
+	assert (row['UB_DEPTH'], row['UB_ALT'], row['CB:UB_barcodes']) == ('1', '1', 'CELL1-1:U1')
+
+
+def test_wrong_umi_tag_dies(tmp_path):
+	result, row = run_tagged(tmp_path, tagged_bam(tmp_path, dict), '--umi-tag', 'XM')
+	assert result.returncode == 1 and row is None
+	assert 'have a UMI (XM tag)' in result.stderr and '--umi-tag' in result.stderr
+
+
+@pytest.mark.parametrize('opts,cells', [
+	(('--cell-tag', 'XC'), ('CELL1-1', 'CELL2-1')),  # wrong tag
+	((), ('CELL1', 'CELL2')),                        # barcodes file has no -1 suffix
+])
+def test_no_matching_barcodes_warns(tmp_path, opts, cells):
+	result, row = run_tagged(tmp_path, tagged_bam(tmp_path, dict), *opts, cells=cells)
+	assert result.returncode == 0, result.stderr
+	assert row['UB_DEPTH'] == '0'
+	assert 'no reads at the variants have a listed barcode in their {} tag'.format(
+		opts[1] if opts else 'CB') in result.stderr
+
+
+def test_atac_with_cell_tag(tmp_path):
+	bam = tagged_bam(tmp_path, lambda t: {'XC': t['CB']})
+	result, row = run_tagged(tmp_path, bam, '--atac', '--cell-tag', 'XC')
+	assert result.returncode == 0, result.stderr
+	assert (row['UB_DEPTH'], row['UB_ALT'], row['CB:UB_barcodes']) == ('3', '1', 'CELL1-1:r1')
+
+
+@pytest.mark.parametrize('tag', ['CBX', 'C', '1B', 'C-'])
+def test_bad_tag_name_dies(tmp_path, tag):
+	result, _ = run_tagged(tmp_path, tagged_bam(tmp_path, dict), '--cell-tag', tag)
+	assert result.returncode == 2 and "isn't a BAM tag" in result.stderr
+
+
+# reference windows cut off inside a long repeat (review.md 2.3)
+
+class FakeFasta:
+	"""stands in for pysam.FastaFile, with one contig"""
+	def __init__(self, seq):
+		self.seq = seq
+		self.fetches = 0
+
+	def fetch(self, chrm, start, end):
+		self.fetches += 1
+		return self.seq[start:end]
+
+	def get_reference_length(self, chrm):
+		return len(self.seq)
+
+
+def test_ref_window_bases_outside_the_window():
+	"""bases before the window are left out, not read from its other end"""
+	ref = RefWindow(FakeFasta('T' * 50 + 'ACGTACGTAC' + 'G' * 50), '1', 52, 58, pad=2)
+	assert (ref.start, ref.end, ref.seq) == (50, 60, 'ACGTACGTAC')
+	assert ref.bases(52, 3) == 'GTA'
+	assert ref.bases(48, 4) == 'AC'      # half in
+	assert ref.bases(45, 3) == ''        # all before
+	assert ref.bases(45, 100) == ref.seq
+	assert ref.bases(58, 10) == 'AC'     # runs off the end
+	assert ref.bases(70, 3) == ''
+
+
+def warnings_for(monkeypatch, refseq, ref, alt, start):
+	"""
+	:return: the warnings given when reads are looked up at a variant on refseq
+	"""
+	class NoReads:
+		def fetch(self, *args):
+			return iter(())
+	found = []
+	monkeypatch.setattr(cb_sniffer, 'warn', found.append)
+	variant(ref, alt, start=start).count_barcodes(NoReads(), {}, fasta=FakeFasta(refseq))
+	return found
+
+
+FLANK_SEQ = 'ACGTTGCAGT' * 300  # 3000 bases with no long repeat
+
+
+@pytest.mark.parametrize('n,start,warns', [
+	(900, 3450, False),    # the first window reaches both ends
+	(1500, 3010, False),   # the repeat runs off its right side only, so it's widened
+	(1500, 4490, False),   # left side only
+	(3000, 4500, False),   # both
+	(15000, 10500, False),
+	(9000, 3010, True),    # further than the widest window, on the right side only
+	(9000, 11990, True),   # left side only
+	(20000, 13000, True),  # both
+])
+@pytest.mark.parametrize('ref,alt', [('A', '-'), ('-', 'A'), ('A', 'AAA')])
+def test_repeat_longer_than_the_widest_window_warns(monkeypatch, ref, alt, n, start, warns):
+	refseq = FLANK_SEQ + 'C' + 'A' * n + 'C' + FLANK_SEQ
+	found = warnings_for(monkeypatch, refseq, ref, alt, start)
+	assert len(found) == warns
+	if warns:
+		assert 'runs past the reference' in found[0] and str(start) in found[0]
+
+
+@pytest.mark.parametrize('n,warns', [(900, False), (1500, False), (9000, True)])
+def test_complex_variant_longer_than_the_widest_window_warns(monkeypatch, n, warns):
+	"""T>GG at the last T of T...TG...G can be written far from its own position"""
+	refseq = FLANK_SEQ + 'T' * n + 'G' * n + FLANK_SEQ
+	found = warnings_for(monkeypatch, refseq, 'T', 'GG', len(FLANK_SEQ) + n)
+	assert len(found) == warns
+
+
+@pytest.mark.parametrize('refseq,start', [
+	('A' * 500 + FLANK_SEQ, 300),   # the repeat starts at the contig's first base
+	(FLANK_SEQ + 'A' * 500, 3200),  # or ends at its last
+	('A' * 600, 300),               # or is the whole contig
+])
+def test_repeat_at_the_end_of_a_contig_does_not_warn(monkeypatch, refseq, start):
+	assert warnings_for(monkeypatch, refseq, 'A', '-', start) == []
+
+
+@pytest.mark.parametrize('n,fetches', [
+	(1, 1), (500, 1),
+	(1960, 2),  # both ends are in the first window, but with few bases past them
+	(3000, 2), (6000, 3), (15000, 4),
+	(40000, 4),  # stops at MAX_PAD
+])
+def test_window_is_widened_only_for_long_repeats(monkeypatch, n, fetches):
+	monkeypatch.setattr(cb_sniffer, 'warn', lambda message: None)
+
+	class NoReads:
+		def fetch(self, *args):
+			return iter(())
+	fasta = FakeFasta(FLANK_SEQ + 'C' + 'A' * n + 'C' + FLANK_SEQ)
+	variant('A', '-', start=3002 + n // 2).count_barcodes(NoReads(), {}, fasta=fasta)
+	assert fasta.fetches == fetches
+
+
+@pytest.mark.parametrize('n', [900, 3000, 6000])
+@pytest.mark.parametrize('ref,alt,ref_len,ins', [('A', '-', 1, ''), ('-', 'A', 0, 'A')])
+def test_widened_window_finds_the_ends_of_the_repeat(n, ref, alt, ref_len, ins):
+	lo, hi = 3000, 3001 + n  # the Cs either side of the As
+	window = RefWindow(FakeFasta(FLANK_SEQ + 'C' + 'A' * n + 'C' + FLANK_SEQ), '1', 3500, 3501)
+	while window.cut_short(*variant(ref, alt, start=3500).repeat_bounds(window)[1:]):
+		assert window.widen()
+	assert variant(ref, alt, start=3500).repeat_bounds(window) == ((lo + 1, 'A', ref_len), lo, hi)
+
+
+# a 3000-base tandem repeat, further than the first window reaches
+UNIT = 'ACGGTCATTGCAGGCTTAACCGTATCGGAT'
+LONG_REPEAT = 'CC' + UNIT * 100 + 'TT'
+
+
+@pytest.mark.parametrize('kind', ['del', 'ins'])
+def test_long_reads_spanning_a_long_repeat(kind):
+	"""
+	reads that span the repeat are called wherever in it their indel was
+	aligned. Reads that end inside it can't show the variant, so aren't counted
+	"""
+	import pysam
+	refseq = FLANK_SEQ + LONG_REPEAT + FLANK_SEQ
+	first, size = len(FLANK_SEQ) + 2, len(UNIT)
+	last = first + size * 99  # start of the last copy
+	start, end = first - 300, last + size + 300
+
+	def read(name, units=0, at=None, start=start, end=end, clip=0):
+		"""a read with units copies added (or removed, if negative) at ref position at"""
+		at = at or end
+		change = units * size
+		seq = (refseq[start:at] + UNIT * max(units, 0) + refseq[at + max(-change, 0):end] + 'G' * clip)
+		cigar = [(0, at - start), (1 if change > 0 else 2, abs(change)), (0, end - at - max(-change, 0)), (4, clip)]
+		a = pysam.AlignedSegment()
+		a.query_name, a.query_sequence, a.reference_id, a.reference_start = name, seq, 0, start
+		a.cigartuples = [(op, n) for op, n in cigar if n]
+		a.mapping_quality = 60
+		a.query_qualities = pysam.qualitystring_to_array('F' * len(seq))
+		a.set_tag('CB', 'CELL')
+		a.set_tag('UB', name)
+		return a
+
+	one = -1 if kind == 'del' else 1
+	middle = first + size * 50
+	reads = [
+		read('ref'),
+		read('alt_left', one, first), read('alt_middle', one, middle), read('alt_right', one, last),
+		read('other_size', 2 * one, first), read('other_type', -one, middle),
+		read('short', start=middle, end=middle + 100),
+		read('short_alt', one, middle, start=middle - 60, end=middle + 60),
+		read('one_side', start=start, end=middle),   # spans one end of the repeat only
+		read('one_side_clipped', start=start, end=middle, clip=40),
+	]
+
+	class Reads:
+		def fetch(self, chrm, start, end):
+			return iter(reads)
+	v = variant(UNIT, '-', start=middle + 1) if kind == 'del' else variant('-', UNIT, start=middle)
+	_, counts = v.count_barcodes(Reads(), {'CELL'}, fasta=FakeFasta(refseq))
+	assert sorted(counts['ref']) == ['CELL:ref']
+	assert sorted(counts['alt']) == ['CELL:alt_left', 'CELL:alt_middle', 'CELL:alt_right']
+
+
+def homopolymer_warnings(monkeypatch, refseq, ref, alt, start):
+	found = []
+	monkeypatch.setattr(cb_sniffer, 'warn', found.append)
+	cb_sniffer.check_homopolymer(variant(ref, alt, start=start), FakeFasta(refseq))
+	return found
+
+
+@pytest.mark.parametrize('ref,alt,offset,n,warns', [
+	('A', '-', 1, 4, False), ('A', '-', 1, 5, True), ('A', '-', 5, 5, True),  # first and last base
+	('-', 'A', 0, 4, False), ('-', 'A', 0, 5, True), ('-', 'A', 5, 5, True),  # either side
+	('AA', '-', 2, 5, True), ('-', 'AAA', 3, 5, True),
+	('AAAAA', '-', 1, 5, True),                         # the whole run
+	('a', '-', 1, 5, True), ('-', 'a', 1, 5, True),
+	('-', 'G', 2, 8, False),                            # not the run's base
+	('CA', '-', 0, 8, False), ('-', 'AG', 2, 8, False),  # more than one base
+	('A', 'G', 2, 8, False), ('AA', 'G', 2, 8, False),  # not an insertion or deletion
+	('A', '-', 1500, 5000, True),                       # runs off the window
+])
+def test_homopolymer_warning(monkeypatch, ref, alt, offset, n, warns):
+	"""offset is the variant's position in the run, from 1"""
+	refseq = FLANK_SEQ + 'C' + 'A' * n + 'C' + FLANK_SEQ
+	found = homopolymer_warnings(monkeypatch, refseq, ref, alt, len(FLANK_SEQ) + 1 + offset)
+	assert len(found) == warns
+	if warns:
+		assert ('at least' in found[0]) == (n == 5000)
+		assert n == 5000 or 'a run of {} As'.format(n) in found[0]
+
+
+@pytest.mark.parametrize('ref,alt,offset', [('CAG', '-', 1), ('-', 'CAG', 0), ('AC', '-', 1)])
+def test_no_homopolymer_warning_in_other_repeats(monkeypatch, ref, alt, offset):
+	refseq = FLANK_SEQ + (ref + alt).strip('-') * 10 + FLANK_SEQ
+	assert homopolymer_warnings(monkeypatch, refseq, ref, alt, len(FLANK_SEQ) + offset) == []
+
+
+@pytest.mark.parametrize('length,warns', [(150, False), (600, False), (601, True), (900, True)])
+def test_homopolymer_warning_only_for_long_reads(tmp_path, length, warns):
+	"""the run of As at the variant is counted either way"""
+	refseq = ('ACGT' * 25)[:99] + 'C' + 'A' * 6 + 'C' + 'ACGT' * 223 + 'A'
+	reads = [('r1', 'CELL1-1', '{}M'.format(length), refseq[60:60 + length], 0, 'U1', 60),
+			 ('r2', 'CELL1-1', '43M1D{}M'.format(length - 43),
+			  refseq[60:103] + refseq[104:61 + length], 0, 'U2', 60)]
+	result, rows = run_atac(tmp_path, reads, '1\t101\t101\tA\t-\tg\tdel', opts=(), refseq=refseq)
+	assert result.returncode == 0, result.stderr
+	assert ('a run of 6 As' in result.stderr) == warns
+	assert (rows[0]['UB_DEPTH'], rows[0]['UB_ALT']) == ('2', '1')
+	assert ('a run of 6 As' in (tmp_path / 'out.log').read_text()) == warns

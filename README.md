@@ -1,4 +1,4 @@
-cb_sniffer 
+	cb_sniffer 
 =============
 
 Mutation barcode caller,  calls mutant and ref barcodes from 10x single cell data   
@@ -9,7 +9,7 @@ Usage
 ```{shell}
 python3 cb_sniffer.py -h
 usage: cb_sniffer.py [-h] [-mq MAPQ] [-bq BASEQ] -r REFERENCE [--pass-only]
-                     [--atac] [--write-mtx]
+                     [--cell-tag TAG] [--umi-tag TAG] [--atac] [--write-mtx]
                      bam_file variant_file barcodes upn
 
 Parse CB barcodes from Single cell rna seq data
@@ -35,7 +35,10 @@ options:
                         repeat, to realign soft-clipped reads at indels, and
                         to decode CRAM input
   --pass-only           VCF input: skip records whose FILTER is not PASS or .
-  --atac                scATAC BAM (no UB/UMI tags): count each fragment (read
+  --cell-tag TAG        BAM tag holding the cell barcode. Default: CB
+  --umi-tag TAG         BAM tag holding the UMI. Default: UB. The README lists
+                        the tags that common single-cell technologies use
+  --atac                scATAC BAM (no UMI tags): count each fragment (read
                         pair) once in place of a UMI, and skip duplicate,
                         secondary and QC-fail reads
   --write-mtx           also write the ref and alt counts per cell as
@@ -44,13 +47,57 @@ options:
 
 ```
 #### BAM or CRAM
-An indexed BAM or CRAM from Cell Ranger, with `CB` and `UB` tags. For a CRAM, the `-r` FASTA must be the reference it was compressed against.
+An indexed BAM or CRAM with a cell barcode tag and a UMI tag, such as the `CB` and `UB` tags that Cell Ranger writes. Other tags can be given with `--cell-tag` and `--umi-tag` ([see below](#cell-barcode-and-umi-tags---cell-tag---umi-tag)). For a CRAM, the `-r` FASTA must be the reference it was compressed against.
 
 Reads flagged secondary (0x100) or QC-fail (0x200) are skipped. A secondary alignment is another, lower-scoring placement of a multi-mapping read, not part of the read's true alignment. Duplicate-flagged reads are kept, since Cell Ranger flags all but one read per UMI and that one often doesn't cover the variant; the per-UMI collapse counts each UMI once anyway.
 
 Each read is counted at most once per variant. Where a read is split into several alignments, the primary alignment's call is used, and a supplementary (0x800) alignment counts only when the primary doesn't cover the site, as with split reads across a large deletion or a fusion junction. (CellRanger BAMs usually have none, but long-read single-cell BAMs from minimap2 often do)
 
-The default is to assume the input bam is from scRNA and has CB and UB tags. If none of the reads with a listed barcode have a `UB` tag, the run stops and suggests `--atac`.
+The default is to assume the input bam is from scRNA and has CB and UB tags. If none of the reads with a listed barcode have a UMI, the run stops and suggests `--umi-tag` or `--atac`.
+
+#### Cell barcode and UMI tags (`--cell-tag`, `--umi-tag`)
+The defaults are `CB` and `UB`, the corrected barcode and UMI in Cell Ranger BAMs. A partial list of tags used in other technologies:
+
+| Technology or pipeline | Cell tag | UMI tag | Options to add | Notes |
+|---|---|---|---|---|
+| 10x Genomics, Cell Ranger (3', 5', Multiome gene expression) | `CB` | `UB` | none | |
+| 10x Genomics, Cell Ranger ATAC, Multiome ATAC | `CB` | none | `--atac` | |
+| 10x Genomics Visium v1/v2, Space Ranger | `CB` | `UB` | none | barcodes are spots, not cells |
+| 10x Genomics Visium HD, Space Ranger 3.1+ | `sb` | `UB` | `--cell-tag sb` | barcodes are 2 µm squares, named like `s_002um_00012_00345-1` |
+| STARsolo | `CB` | `UB` | none | needs `CB UB` in `--outSAMattributes` and a coordinate-sorted BAM |
+| Optimus (WARP) | `CB` | `UB` | none | |
+| Drop-seq tools (Drop-seq, Seq-Well) | `XC` | `XM` | `--cell-tag XC --umi-tag XM` | |
+| zUMIs (Smart-seq3 and others) | `BC` | `UB` | `--cell-tag BC` | reads with no UMI, such as Smart-seq3 internal reads, are skipped |
+| BD Rhapsody | `CB` | `MA` | `--umi-tag MA` | cells are numbers. `MA` is the adjusted UMI; `MR` is the raw one |
+| Parse Biosciences split-pipe | `CB` | `pN` | `--umi-tag pN` | from user reports, not Parse's documentation, so check your BAM. The same `CB` can occur in different sublibraries: run each sublibrary's BAM separately |
+| Illumina DRAGEN Single Cell RNA | `XB` | `RX` | `--cell-tag XB --umi-tag RX` | uncorrected sequences: reads with a barcode error are lost, and a UMI error looks like an extra UMI |
+| PacBio Iso-Seq, Kinnex single-cell | `CB` | `XM` | `--umi-tag XM` | see below |
+| Oxford Nanopore, `wf-single-cell` | `CB` | `UB` | none | |
+
+- Use error-corrected UMIs when possible. Sequencing errors in UMIs are indistinguishable from unique molecules.
+- Reads whose UMI is missing, empty or `-` (used by STARsolo for unassigned UMIs) are skipped.
+- PacBio's tag list also has `UB` for the corrected UMI, but says that no tool currently writes it; after `isoseq correct`, the corrected UMI is in `XM`. After `isoseq groupdedup` each read is already one molecule, with no base qualities, so `-bq` has no effect.
+- Probe-based assays (10x Flex, Visium v2 (CytAssist), Visium on FFPE tissue, and Visium HD other than Visium HD 3') can't provide variant information and are thus not supported.
+- Methods with no UMI, such as Smart-seq2, aren't supported.
+
+UMIs are expected to be corrected for sequencing errors already. cb_sniffer groups reads by their exact cell barcode and UMI, so with uncorrected UMIs, an error in one splits a molecule into two and inflates the counts. The reads don't need to be deduplicated or collapsed into consensus reads first: cb_sniffer combines the reads of each UMI itself, and calls the UMI only if at least 75% of them agree.
+- **Short reads:** Cell Ranger corrects UMIs, and writes them to `UB` (the raw ones are in `UR`).
+- **Long reads:** UMI errors are more common, so correction matters more. For Oxford Nanopore data, we suggest EPI2ME's [wf-single-cell](https://github.com/epi2me-labs/wf-single-cell), which writes corrected UMIs to `UB` in its tagged BAM. Not every long-read pipeline does this: some put the raw UMI in `UB`, or the corrected one in another tag.
+
+#### Long reads (ONT, PacBio)
+Long-read BAMs are run the same way as short-read ones, but be careful with indels in homopolymers (runs of one base). Nanopore sequencing often gets the length of a run wrong, and such a read looks just like one with a 1-base insertion or deletion. In 10x 3' v3 data from an ONT PromethION, this is how often UMIs appeared to have a variant that wasn't there:
+
+| Variant | Alt UMIs |
+|---|---|
+| SNV | 0.3-2% |
+| 1-base deletion, not in a run | 0.5% |
+| 1-base deletion in a run of 4 | 5% |
+| 1-base deletion in a run of 5 | 17% |
+| 1-base deletion in a run of 6 or more | 36-42% |
+| 1-base insertion in a run of 5 / 6 / 7 | 3% / 5% / 13% |
+| 1-base insertion in a run of 8 or more | 28-39% |
+
+If any of the first 1000 reads at the variants is over 600 bases, the BAM is taken to be long reads, and a warning is printed (and logged) for each insertion or deletion of a homopolymer's own base in a run of 5 or more. These variants are still counted, but don't call a cell mutant from them alone. Raising `-bq` doesn't help: a cutoff of 20 left these rates about the same and lost more of the correct reads. Error rates depend on the platform, chemistry and basecaller; PacBio HiFi data wasn't tested.
 
 #### scATAC and Multiome (`--atac`)
 scATAC BAMs (Cell Ranger ATAC or ARC) have `CB` tags but no `UB` UMIs. With `--atac`:
@@ -75,26 +122,25 @@ Either a VCF/BCF file (plain, gzipped or bgzipped, no index needed) or a tab-sep
 
 ##### TSV
 ```{shell}
-chrm	start	stop	ref	var	gene_name	trv_type
+chr	start	stop	ref	var	gene_name	trv_type
 19	4xxx	4xxx	G	A	gene_name	silent/misense/frame_shift  
 ```
 
 The header line is optional. The first line is treated as a header if it starts with `#` or its `start` column isn't an integer; otherwise it's read as a variant.
 
-Accepted `ref`/`var` notations (`start` is 1-based; `stop` isn't used):
+Accepted `ref`/`var` notations (`start` and `stop` are 1-based and inclusive):
 
-| Event | Example ref / var | `start` |
-|-------|-------------------|---------|
-| SNV | `G` / `A` | the base |
-| Multi-base substitution | `ATC` / `GGC` | first base |
-| Deletion, dash style | `CT` / `-` | first deleted base |
-| Insertion, dash style | `-` / `AC` | base before the insertion |
-| Deletion, VCF style | `ACT` / `A` | anchor base (VCF POS) |
-| Insertion, VCF style | `A` / `AAC` | anchor base (VCF POS) |
-| Complex (unequal-length substitution) | `ACCT` / `GCGGGAAA` | first base |
+| Event | Example ref / var | `start` | `stop` |
+|-------|-------------------|---------|--------|
+| SNV | `G` / `A` | the base | same as `start` |
+| Multi-base substitution | `ATC` / `GGC` | first base | last base |
+| Deletion, dash style | `CT` / `-` | first deleted base | last deleted base |
+| Insertion, dash style | `-` / `AC` | base before the insertion | same as `start`, or `start` + 1 (MAF) |
+| Deletion, VCF style | `ACT` / `A` | anchor base (VCF POS) | last base of `ref` |
+| Insertion, VCF style | `A` / `AAC` | anchor base (VCF POS) | same as `start` |
+| Complex (unequal-length substitution) | `ACCT` / `GCGGGAAA` | first base | last base of `ref` |
 
-Shared padding bases are trimmed, so `TG` / `CG` is counted as the SNV `T` / `C`, and `ACCT` / `ACGGGAAT` as the complex variant `C` / `GGGAA` at the third base. A variant whose ref and alt are the same is skipped with a warning.
-For multi-base substitutions, only reads covering every base without a gap are counted, and every base must pass `-bq`: a single base below it drops the read.
+0-based coordintes or unsupported characters will cause an error.
 
 #### Reference (`-r`, required)
 An indexed FASTA (`samtools faidx`; bgzipped is fine): the reference the reads were aligned to. `-r` is now required. Earlier versions made it optional, and without it matched indels only at the exact position given.
@@ -104,6 +150,7 @@ An indexed FASTA (`samtools faidx`; bgzipped is fine): the reference the reads w
 - A read is called from its CIGAR only if it's aligned with no soft clip, splice or mismatch across the whole repeat the indel is in, plus 5 bases further on any side where the alignment stops at a clip or splice. Such a read is ref if it has no indel there, and alt if its only indel there is the variant.
 - Other reads near an indel, such as reads soft-clipped at an insertion or tandem duplication, or reads with a deletion near their end aligned as mismatches, are realigned. The part of the read near the indel, soft clips included, is aligned (Smith-Waterman, with BWA-MEM's scores) to the reference and to the reference with the indel applied. The read is called if it scores at least 3 better against one than the other. Reads that end inside the repeat score the same against both and aren't counted. A read that scores closer to one but covers the repeat with a different indel there, or with different inserted bases, is a third allele and isn't counted as either. Since an insertion in a repeat could be placed anywhere along it, an alt read must match the alt sequence across the whole repeat.
 - A read spliced across the repeat isn't counted.
+- Repeats are followed for up to 8000 bases either side of the variant. If a repeat runs further than that, a warning is printed, and the variant's counts may be wrong. Only reads that span a whole repeat can be called, so an indel in a long one needs long reads. Realigning them is slow in repeats of several kb: about 0.2 seconds per read at 3 kb, 0.8 at 6 kb and 5 at 15 kb.
 - Bases below `-bq` count for neither allele. A read with one in the repeat or the 5 bases either side, or in its inserted bases, is realigned rather than called from its CIGAR, and low-quality bases are replaced by N (which scores 0 against any base) before it is realigned. A read whose low-quality bases are the ones that tell ref from alt, such as an insertion's bases, isn't counted.
 - Complex variants (ref and alt differ in length after trimming, e.g. `ACCT` / `GCGGGAAA`) can be aligned in many ways: as mismatches plus an insertion or deletion, as a deletion next to an insertion, or soft-clipped. A read is called ref from its CIGAR if it matches the reference across the substitution and 5 bases either side, as above. Every other read that reaches the substitution is realigned to the reference and to the reference with the substitution applied.
 
