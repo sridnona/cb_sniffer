@@ -1320,7 +1320,7 @@ def test_no_umis_without_atac_dies(tmp_path):
 	"""issue #17: an ATAC BAM used to give empty output with no error"""
 	result, rows = run_atac(tmp_path, ATAC_SNV_READS, opts=())
 	assert result.returncode == 1
-	assert 'have a UB (UMI) tag' in result.stderr and '--atac' in result.stderr
+	assert 'have a UMI (UB tag)' in result.stderr and '--atac' in result.stderr
 	assert rows is None and not list(tmp_path.glob('out_*.tsv'))
 
 
@@ -1453,13 +1453,13 @@ def test_atac_with_umis_warns(tmp_path, default_run):
 	"""--atac on a scRNA BAM warns; every read with a CB is counted as its own fragment"""
 	cmd = [sys.executable, SCRIPT, '-r', REFERENCE, '--atac', BAM, VARIANTS, BARCODES, 'out']
 	result = subprocess.run(cmd, cwd=str(tmp_path), check=True, capture_output=True, text=True)
-	assert '--atac given, but reads have UB (UMI) tags' in result.stderr
+	assert '--atac given, but reads have UMIs (UB tag)' in result.stderr
 
 
 def test_rna_bam_passes_umi_check(tmp_path):
 	cmd = [sys.executable, SCRIPT, '-r', REFERENCE, BAM, VARIANTS, BARCODES, 'out']
 	result = subprocess.run(cmd, cwd=str(tmp_path), check=True, capture_output=True, text=True)
-	assert 'UB (UMI) tag' not in result.stderr
+	assert 'UB tag' not in result.stderr
 
 
 # --- scATAC (--atac), real data ---------------------------------------------------
@@ -1510,7 +1510,7 @@ def test_real_atac_without_flag_dies(tmp_path):
 
 def test_real_atac_no_umi_warning(atac_run):
 	result, _ = atac_run
-	assert 'UB (UMI) tag' not in result.stderr
+	assert 'UB tag' not in result.stderr
 
 
 # fragments (ref + alt) / alt fragments, checked against an independent pysam count
@@ -1684,6 +1684,113 @@ def test_snp_reads_match_pileup(tmp_path, seed):
 	assert all(results[k] for k in results if k[2] == 1)
 	# overlapping mates did change some calls, so that logic was tested
 	assert any(results[k] != results[k[:3] + (False,)] for k in results if k[3])
+
+
+# --cell-tag and --umi-tag
+
+def retag(src, dest, change):
+	"""copy a BAM, passing each read's tags through change(dict) -> dict"""
+	import pysam
+	with pysam.AlignmentFile(src) as bam, pysam.AlignmentFile(dest, 'wb', template=bam) as out:
+		for a in bam:
+			a.set_tags(list(change(dict(a.get_tags())).items()))
+			out.write(a)
+	pysam.index(dest)
+	return dest
+
+
+def assert_same_output(a, b):
+	assert [normalized(r) for r in a['AllCounts']] == [normalized(r) for r in b['AllCounts']]
+	for name in ('counts_CB', 'counts_UB'):
+		assert sorted(map(str, a[name])) == sorted(map(str, b[name]))
+
+
+@pytest.mark.parametrize('cell,umi', [('CB', 'XM'), ('XC', 'XM'), ('sb', 'UB')])
+def test_custom_tags_give_the_same_counts(tmp_path, default_run, cell, umi):
+	"""the test data with its tags renamed, and wrong values in CB/UB if they're not in use"""
+	def change(tags):
+		cb, ub = tags.pop('CB', None), tags.pop('UB', None)
+		tags.update(CB='AAACCTGAGAATGTTG-1', UB='AAAAAAAAAA')
+		for tag, value in ((cell, cb), (umi, ub)):
+			tags.pop(tag, None)
+			if value is not None:
+				tags[tag] = value
+		return tags
+	bam = retag(BAM, str(tmp_path / 'retagged.bam'), change)
+	assert_same_output(run(tmp_path, '--cell-tag', cell, '--umi-tag', umi, bam=bam), default_run)
+
+
+def tagged_bam(tmp_path, change, reads=None):
+	"""CELL1-1 has an alt and a ref UMI, CELL2-1 has one ref UMI; tags go through change()"""
+	reads = reads or [with_umi(atac_read('r1', 'CELL1-1', True), 'U1'),
+					  with_umi(atac_read('r2', 'CELL1-1'), 'U2'),
+					  with_umi(atac_read('r3', 'CELL2-1'), 'U3')]
+	return retag(write_atac_bam(tmp_path, reads), str(tmp_path / 'tagged.bam'), change)
+
+
+def run_tagged(tmp_path, bam, *opts, cells=('CELL1-1', 'CELL2-1')):
+	"""run on a BAM from tagged_bam(); return (CompletedProcess, AllCounts row or None)"""
+	import pysam
+	(tmp_path / 'bc.tsv').write_text(''.join(c + '\n' for c in cells))
+	(tmp_path / 'v.tsv').write_text('1\t100\t100\tA\tC\tg\tsnp\n')
+	(tmp_path / 'ref.fa').write_text('>1\n' + 'A' * 1000 + '\n')
+	pysam.faidx(str(tmp_path / 'ref.fa'))
+	result = subprocess.run([sys.executable, SCRIPT, '-r', 'ref.fa', *opts, bam, 'v.tsv', 'bc.tsv', 'out'],
+							cwd=str(tmp_path), capture_output=True, text=True)
+	out = tmp_path / 'out_AllCounts.tsv'
+	return result, read_tsv(str(out))[0] if out.exists() else None
+
+
+def test_integer_cell_tag(tmp_path):
+	"""BD Rhapsody numbers its cells, and the tag can be stored as an integer"""
+	number = {'CELL1-1': 7, 'CELL2-1': 70}
+	bam = tagged_bam(tmp_path, lambda t: {'CB': number[t['CB']], 'MA': t['UB']})
+	result, row = run_tagged(tmp_path, bam, '--umi-tag', 'MA', cells=('7', '70'))
+	assert result.returncode == 0, result.stderr
+	assert (row['UB_DEPTH'], row['UB_ALT'], row['CB:UB_barcodes']) == ('3', '1', '7:U1')
+
+
+@pytest.mark.parametrize('missing', ['-', ''])
+def test_unassigned_umi_is_skipped(tmp_path, missing):
+	"""STARsolo writes UB:Z:- for a UMI it couldn't assign. That isn't a UMI shared by those reads"""
+	reads = [with_umi(atac_read('r1', 'CELL1-1', True), 'U1'),
+			 with_umi(atac_read('r2', 'CELL1-1', True), 'none'),
+			 with_umi(atac_read('r3', 'CELL2-1', True), 'none')]
+	bam = tagged_bam(tmp_path, lambda t: dict(t, UB=missing if t['UB'] == 'none' else t['UB']), reads)
+	result, row = run_tagged(tmp_path, bam)
+	assert result.returncode == 0, result.stderr
+	assert (row['UB_DEPTH'], row['UB_ALT'], row['CB:UB_barcodes']) == ('1', '1', 'CELL1-1:U1')
+
+
+def test_wrong_umi_tag_dies(tmp_path):
+	result, row = run_tagged(tmp_path, tagged_bam(tmp_path, dict), '--umi-tag', 'XM')
+	assert result.returncode == 1 and row is None
+	assert 'have a UMI (XM tag)' in result.stderr and '--umi-tag' in result.stderr
+
+
+@pytest.mark.parametrize('opts,cells', [
+	(('--cell-tag', 'XC'), ('CELL1-1', 'CELL2-1')),  # wrong tag
+	((), ('CELL1', 'CELL2')),                        # barcodes file has no -1 suffix
+])
+def test_no_matching_barcodes_warns(tmp_path, opts, cells):
+	result, row = run_tagged(tmp_path, tagged_bam(tmp_path, dict), *opts, cells=cells)
+	assert result.returncode == 0, result.stderr
+	assert row['UB_DEPTH'] == '0'
+	assert 'no reads at the variants have a listed barcode in their {} tag'.format(
+		opts[1] if opts else 'CB') in result.stderr
+
+
+def test_atac_with_cell_tag(tmp_path):
+	bam = tagged_bam(tmp_path, lambda t: {'XC': t['CB']})
+	result, row = run_tagged(tmp_path, bam, '--atac', '--cell-tag', 'XC')
+	assert result.returncode == 0, result.stderr
+	assert (row['UB_DEPTH'], row['UB_ALT'], row['CB:UB_barcodes']) == ('3', '1', 'CELL1-1:r1')
+
+
+@pytest.mark.parametrize('tag', ['CBX', 'C', '1B', 'C-'])
+def test_bad_tag_name_dies(tmp_path, tag):
+	result, _ = run_tagged(tmp_path, tagged_bam(tmp_path, dict), '--cell-tag', tag)
+	assert result.returncode == 2 and "isn't a BAM tag" in result.stderr
 
 
 # reference windows cut off inside a long repeat (review.md 2.3)

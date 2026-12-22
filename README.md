@@ -1,4 +1,4 @@
-cb_sniffer 
+	cb_sniffer 
 =============
 
 Mutation barcode caller,  calls mutant and ref barcodes from 10x single cell data   
@@ -9,7 +9,7 @@ Usage
 ```{shell}
 python3 cb_sniffer.py -h
 usage: cb_sniffer.py [-h] [-mq MAPQ] [-bq BASEQ] -r REFERENCE [--pass-only]
-                     [--atac]
+                     [--cell-tag TAG] [--umi-tag TAG] [--atac]
                      bam_file variant_file barcodes upn
 
 Parse CB barcodes from Single cell rna seq data
@@ -35,21 +35,49 @@ options:
                         repeat, to realign soft-clipped reads at indels, and
                         to decode CRAM input
   --pass-only           VCF input: skip records whose FILTER is not PASS or .
-  --atac                scATAC BAM (no UB/UMI tags): count each fragment (read
+  --cell-tag TAG        BAM tag holding the cell barcode. Default: CB
+  --umi-tag TAG         BAM tag holding the UMI. Default: UB. The README lists
+                        the tags that common single-cell technologies use
+  --atac                scATAC BAM (no UMI tags): count each fragment (read
                         pair) once in place of a UMI, and skip duplicate,
                         secondary and QC-fail reads
 
 ```
 #### BAM or CRAM
-An indexed BAM or CRAM from Cell Ranger, with `CB` and `UB` tags. For a CRAM, the `-r` FASTA must be the reference it was compressed against.
+An indexed BAM or CRAM with a cell barcode tag and a UMI tag, such as the `CB` and `UB` tags that Cell Ranger writes. Other tags can be given with `--cell-tag` and `--umi-tag` ([see below](#cell-barcode-and-umi-tags---cell-tag---umi-tag)). For a CRAM, the `-r` FASTA must be the reference it was compressed against.
 
 Reads flagged secondary (0x100) or QC-fail (0x200) are skipped. A secondary alignment is another, lower-scoring placement of a multi-mapping read, not part of the read's true alignment. Duplicate-flagged reads are kept, since Cell Ranger flags all but one read per UMI and that one often doesn't cover the variant; the per-UMI collapse counts each UMI once anyway.
 
 Each read is counted at most once per variant. Where a read is split into several alignments, the primary alignment's call is used, and a supplementary (0x800) alignment counts only when the primary doesn't cover the site, as with split reads across a large deletion or a fusion junction. (CellRanger BAMs usually have none, but long-read single-cell BAMs from minimap2 often do)
 
-The default is to assume the input bam is from scRNA and has CB and UB tags. If none of the reads with a listed barcode have a `UB` tag, the run stops and suggests `--atac`.
+The default is to assume the input bam is from scRNA and has CB and UB tags. If none of the reads with a listed barcode have a UMI, the run stops and suggests `--umi-tag` or `--atac`.
 
-UMIs are expected to be corrected for sequencing errors already. cb_sniffer groups reads by their exact `CB` and `UB`, so with uncorrected UMIs, an error in one splits a molecule into two and inflates the counts. The reads don't need to be deduplicated or collapsed into consensus reads first: cb_sniffer combines the reads of each UMI itself, and calls the UMI only if at least 75% of them agree.
+#### Cell barcode and UMI tags (`--cell-tag`, `--umi-tag`)
+The defaults are `CB` and `UB`, the corrected barcode and UMI in Cell Ranger BAMs. A partial list of tags used in other technologies:
+
+| Technology or pipeline | Cell tag | UMI tag | Options to add | Notes |
+|---|---|---|---|---|
+| 10x Genomics, Cell Ranger (3', 5', Multiome gene expression) | `CB` | `UB` | none | |
+| 10x Genomics, Cell Ranger ATAC, Multiome ATAC | `CB` | none | `--atac` | |
+| 10x Genomics Visium v1/v2, Space Ranger | `CB` | `UB` | none | barcodes are spots, not cells |
+| 10x Genomics Visium HD, Space Ranger 3.1+ | `sb` | `UB` | `--cell-tag sb` | barcodes are 2 µm squares, named like `s_002um_00012_00345-1` |
+| STARsolo | `CB` | `UB` | none | needs `CB UB` in `--outSAMattributes` and a coordinate-sorted BAM |
+| Optimus (WARP) | `CB` | `UB` | none | |
+| Drop-seq tools (Drop-seq, Seq-Well) | `XC` | `XM` | `--cell-tag XC --umi-tag XM` | |
+| zUMIs (Smart-seq3 and others) | `BC` | `UB` | `--cell-tag BC` | reads with no UMI, such as Smart-seq3 internal reads, are skipped |
+| BD Rhapsody | `CB` | `MA` | `--umi-tag MA` | cells are numbers. `MA` is the adjusted UMI; `MR` is the raw one |
+| Parse Biosciences split-pipe | `CB` | `pN` | `--umi-tag pN` | from user reports, not Parse's documentation, so check your BAM. The same `CB` can occur in different sublibraries: run each sublibrary's BAM separately |
+| Illumina DRAGEN Single Cell RNA | `XB` | `RX` | `--cell-tag XB --umi-tag RX` | uncorrected sequences: reads with a barcode error are lost, and a UMI error looks like an extra UMI |
+| PacBio Iso-Seq, Kinnex single-cell | `CB` | `XM` | `--umi-tag XM` | see below |
+| Oxford Nanopore, `wf-single-cell` | `CB` | `UB` | none | |
+
+- Use error-corrected UMIs when possible. Sequencing errors in UMIs are indistinguishable from unique molecules.
+- Reads whose UMI is missing, empty or `-` (used by STARsolo for unassigned UMIs) are skipped.
+- PacBio's tag list also has `UB` for the corrected UMI, but says that no tool currently writes it; after `isoseq correct`, the corrected UMI is in `XM`. After `isoseq groupdedup` each read is already one molecule, with no base qualities, so `-bq` has no effect.
+- Probe-based assays (10x Flex, Visium v2 (CytAssist), Visium on FFPE tissue, and Visium HD other than Visium HD 3') can't provide variant information and are thus not supported.
+- Methods with no UMI, such as Smart-seq2, aren't supported.
+
+UMIs are expected to be corrected for sequencing errors already. cb_sniffer groups reads by their exact cell barcode and UMI, so with uncorrected UMIs, an error in one splits a molecule into two and inflates the counts. The reads don't need to be deduplicated or collapsed into consensus reads first: cb_sniffer combines the reads of each UMI itself, and calls the UMI only if at least 75% of them agree.
 - **Short reads:** Cell Ranger corrects UMIs, and writes them to `UB` (the raw ones are in `UR`).
 - **Long reads:** UMI errors are more common, so correction matters more. For Oxford Nanopore data, we suggest EPI2ME's [wf-single-cell](https://github.com/epi2me-labs/wf-single-cell), which writes corrected UMIs to `UB` in its tagged BAM. Not every long-read pipeline does this: some put the raw UMI in `UB`, or the corrected one in another tag.
 
