@@ -9,7 +9,7 @@ Usage
 ```{shell}
 python3 cb_sniffer.py -h
 usage: cb_sniffer.py [-h] [-mq MAPQ] [-bq BASEQ] -r REFERENCE [--pass-only]
-                     [--cell-tag TAG] [--umi-tag TAG] [--atac]
+                     [--cell-tag TAG] [--umi-tag TAG] [--atac] [--write-mtx]
                      bam_file variant_file barcodes upn
 
 Parse CB barcodes from Single cell rna seq data
@@ -41,6 +41,9 @@ options:
   --atac                scATAC BAM (no UMI tags): count each fragment (read
                         pair) once in place of a UMI, and skip duplicate,
                         secondary and QC-fail reads
+  --write-mtx           also write the ref and alt counts per cell as
+                        10x-style matrix folders, for Seurat and scanpy, in
+                        <upn>_matrix/
 
 ```
 #### BAM or CRAM
@@ -172,12 +175,31 @@ AAACCTGCATAAGACA-1
     1. variant list with barcodes supporting a variant :_AllCounts.tsv
     2. read counts for Chromium cellular barcode sequence(CB_tag) : _counts_CB.tsv
     3. read counts for Chromium molecular barcode(UB_tag): _counts_UB.tsv (with --atac: per fragment)
+    4. with --write-mtx, ref and alt counts per cell as 10x-style matrix folders: _matrix/ (see below)
 
 
 * Additional info on tags
 [bam_tags](https://support.10xgenomics.com/single-cell-gene-expression/software/pipelines/latest/output/bam)
 
 
+### Matrix output for Seurat and scanpy (`--write-mtx`)
+
+`--write-mtx` also writes the per-cell counts as two 10x-style folders, in addition to the usual outputs:
+
+```
+sample_matrix/
+  alt/          matrix.mtx.gz, barcodes.tsv.gz, features.tsv.gz
+  ref/          same barcodes and features, ref counts
+  variants.tsv  one line per matrix row, with position, alleles, type and gene
+```
+
+Rows are variants, in the order of `_AllCounts.tsv`. Columns are all the barcodes you supplied, in file order. Values are UMIs (fragments with `--atac`), the same as in `_counts_CB.tsv`. Variants are named `chrom:start:ref>alt`, with any `_` or `|` changed to `-`.
+
+Always use both matrices. A cell with alt = 0 is ref only if ref > 0, and has no coverage if ref = 0.
+
+For example commands, from running cb_sniffer on a 10x 5' BAM to showing mutant cells on an existing UMAP, see:
+- [Seurat](docs/seurat.md)
+- [scanpy](docs/scanpy.md)
 
 Dependencies
 -------
